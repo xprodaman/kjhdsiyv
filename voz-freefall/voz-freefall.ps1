@@ -41,6 +41,7 @@ $Navegadores = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 $script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
 $script:Descanso = @{}   # hasta cuándo no se usa cada modelo que ha llegado a su límite
 $script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
+$script:VozOida = $false  # si en la última grabación se distinguía una voz
 $script:Tarea = ''        # el trabajo largo que se está haciendo, si hay uno
 $script:Paso = 1
 $script:Programa = ''     # programa que se maneja ahora
@@ -267,13 +268,63 @@ function Start-Grabacion {
     return $false
 }
 
+# Deja en la grabación solo el trozo con voz: con mucho silencio, Gemini a veces cree que no se ha dicho nada.
+# $Desde = segundos del principio que sobran (el pitido). Si no distingue la voz, deja el audio entero.
+function Compress-Voz([string]$Archivo, [double]$Desde) {
+    $script:VozOida = $false
+    $b = [IO.File]::ReadAllBytes($Archivo)
+    if ($b.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'RIFF') { return }
+    $datos = 0; $largo = 0; $formato = $false
+    for ($i = 12; $i + 8 -le $b.Length; ) {
+        $id = [Text.Encoding]::ASCII.GetString($b, $i, 4)
+        $tam = [BitConverter]::ToInt32($b, $i + 4)
+        if ($tam -lt 0) { return }
+        if ($id -eq 'fmt ') { $formato = [BitConverter]::ToInt16($b, $i + 10) -eq 1 -and [BitConverter]::ToInt32($b, $i + 12) -eq 16000 -and [BitConverter]::ToInt16($b, $i + 22) -eq 16 }
+        if ($id -eq 'data') { $datos = $i + 8; $largo = [Math]::Min($tam, $b.Length - $datos); break }
+        $i += 8 + $tam + ($tam % 2)
+    }
+    if (-not $formato -or -not $datos) { return }
+
+    # Volumen de cada décima de segundo (1600 muestras; se mira una de cada cuatro, que es más rápido).
+    $m = New-Object 'int16[]' ([int][Math]::Floor($largo / 2))
+    [Buffer]::BlockCopy($b, $datos, $m, 0, $m.Length * 2)
+    $trozos = [int][Math]::Floor($m.Length / 1600)
+    $inicio = [int][Math]::Floor($Desde * 10)
+    if ($trozos - $inicio -lt 5) { return }
+    $vol = New-Object 'double[]' $trozos
+    for ($t = $inicio; $t -lt $trozos; $t++) {
+        $suma = 0.0; $fin = ($t + 1) * 1600
+        for ($k = $t * 1600; $k -lt $fin; $k += 4) { $x = [double]$m[$k]; $suma += $x * $x }
+        $vol[$t] = [Math]::Sqrt($suma / 400)
+    }
+    $orden = @($vol[$inicio..($trozos - 1)] | Sort-Object)
+    if ($orden[-1] -lt 60) { throw 'El micrófono casi no ha captado sonido. Comprueba que no esté silenciado y que Windows use el micrófono correcto.' }
+    $limite = [Math]::Max(120, 3 * $orden[[int][Math]::Floor($orden.Count / 10)])   # tres veces el ruido de fondo
+    $con = @($inicio..($trozos - 1) | Where-Object { $vol[$_] -gt $limite })
+    if ($con.Count -lt 3) { Write-Host '  No distingo bien tu voz del ruido; envío todo el audio.'; return }
+
+    $script:VozOida = $true
+    $a = [Math]::Max($inicio, $con[0] - 5) * 3200
+    $z = [Math]::Min($trozos, $con[-1] + 6) * 3200
+    Write-Host ('  Voz: {0:N1} segundos.' -f (($z - $a) / 32000))
+    $f = New-Object IO.BinaryWriter ([IO.File]::Create($Archivo))
+    try {
+        $f.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $f.Write([int](36 + $z - $a)); $f.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+        $f.Write([int]16); $f.Write([int16]1); $f.Write([int16]1); $f.Write([int]16000); $f.Write([int]32000); $f.Write([int16]2); $f.Write([int16]16)
+        $f.Write([Text.Encoding]::ASCII.GetBytes('data')); $f.Write([int]($z - $a)); $f.Write($b, $datos + $a, $z - $a)
+    }
+    finally { $f.Close() }
+}
+
 function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
     if ($Segundos -gt $MaxSegundos) { $MaxSegundos = $Segundos }   # solo mientras dura esta grabación
     [void](Invoke-Mci 'open new type waveaudio alias vozff')
     try {
         [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
         $mide = Start-Grabacion
+        $desde = [Diagnostics.Stopwatch]::StartNew()
         Invoke-Pitido
+        $pitido = $desde.Elapsed.TotalSeconds
         if ($mide) { Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red }
         else { Write-Host "ESCUCHANDO $Segundos segundos... di la orden (o pulsa Intro al terminar)." -ForegroundColor Red }
         Start-Sleep -Milliseconds 300   # que el eco del pitido no cuente como voz
@@ -299,6 +350,7 @@ function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
     if ((Get-Item -LiteralPath $Archivo).Length -lt 8000) {
         throw 'El micrófono no ha grabado nada. Cierra otros programas que lo usen (llamadas, grabadoras) y prueba otra vez.'
     }
+    Compress-Voz $Archivo $pitido
 }
 
 # Reconocedor de voz de Windows, en este PC y solo para la palabra clave. Nada si no está instalado.
@@ -546,7 +598,7 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
         }
         $ocupados = @()   # solo se reintentan los modelos con un fallo pasajero
         foreach ($modelo in $pendientes) {
-            Write-Host "  Preguntando a $modelo (máximo $EsperaSegundos segundos)..."
+            Write-Host "  Preguntando a $modelo..."
             try {
                 $r = Invoke-Gemini $modelo $bytes $Clave $EsperaSegundos
             }
@@ -931,6 +983,10 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
     $explicado = $false
     try {
         $plan = Get-Plan $Wav $Clave $script:Programa
+        if ($plan.accion -eq 'nada' -and $script:VozOida) {
+            Write-Host '  Se oye una voz, pero no la ha entendido. Pregunto a un modelo más listo.'
+            $plan = Get-Plan $Wav $Clave $script:Programa -Listo
+        }
         if ($plan.accion -eq 'largo') {
             Write-Aviso 'Cuéntame el trabajo después del pitido. Tienes 30 segundos.' 'Cyan'
             Save-Voz $Wav 30
