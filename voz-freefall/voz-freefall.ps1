@@ -45,6 +45,7 @@ $script:VozOida = $false  # si en la última grabación se distinguía una voz
 $script:Tarea = ''        # el trabajo largo que se está haciendo, si hay uno
 $script:Paso = 1
 $script:Programa = ''     # programa que se maneja ahora
+$script:UsaGrabador = $true   # pasa a $false si este PC no deja grabar por trozos; entonces se graba con MCI
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
@@ -268,6 +269,143 @@ function Start-Grabacion {
     return $false
 }
 
+# Graba del micrófono en trozos de una décima de segundo, para poder saber cuándo se deja de hablar.
+function Initialize-Grabador {
+    if ('VozFreefall.Grabador' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace VozFreefall {
+    public class Grabador {
+        [StructLayout(LayoutKind.Sequential, Pack = 2)] struct Formato { public ushort Tipo; public ushort Canales; public uint Muestras; public uint Bytes; public ushort Bloque; public ushort Bits; public ushort Extra; }
+        [StructLayout(LayoutKind.Sequential)] struct Cabecera { public IntPtr Datos; public uint Largo; public uint Grabado; public IntPtr Usuario; public uint Estado; public uint Vueltas; public IntPtr Siguiente; public IntPtr Reservado; }
+        [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, uint id, ref Formato f, IntPtr aviso, IntPtr dato, uint opciones);
+        [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, IntPtr c, int tam);
+        [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, IntPtr c, int tam);
+        [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, IntPtr c, int tam);
+        [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
+        [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+        [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
+        const int Trozo = 3200, Cuantos = 30;   // 0,1 s cada uno; 3 s de margen
+        static readonly int Tam = Marshal.SizeOf(typeof(Cabecera));
+        IntPtr h = IntPtr.Zero;
+        IntPtr[] cabeceras = new IntPtr[Cuantos], datos = new IntPtr[Cuantos];
+        int turno = 0;
+        static void Ver(int codigo) { if (codigo != 0) throw new Exception("El micrófono no responde (código " + codigo + ")."); }
+        public void Abrir() {
+            Formato f = new Formato();
+            f.Tipo = 1; f.Canales = 1; f.Muestras = 16000; f.Bytes = 32000; f.Bloque = 2; f.Bits = 16;
+            Ver(waveInOpen(out h, 0xFFFFFFFF, ref f, IntPtr.Zero, IntPtr.Zero, 0));
+            for (int i = 0; i < Cuantos; i++) {
+                datos[i] = Marshal.AllocHGlobal(Trozo);
+                cabeceras[i] = Marshal.AllocHGlobal(Tam);
+                Cabecera c = new Cabecera();
+                c.Datos = datos[i]; c.Largo = Trozo;
+                Marshal.StructureToPtr(c, cabeceras[i], false);
+                Ver(waveInPrepareHeader(h, cabeceras[i], Tam));
+                Ver(waveInAddBuffer(h, cabeceras[i], Tam));
+            }
+            Ver(waveInStart(h));
+        }
+        // El siguiente trozo grabado, o null si todavía no está.
+        public byte[] Leer() {
+            Cabecera c = (Cabecera)Marshal.PtrToStructure(cabeceras[turno], typeof(Cabecera));
+            if ((c.Estado & 1) == 0) return null;
+            byte[] b = new byte[c.Grabado];
+            Marshal.Copy(c.Datos, b, 0, b.Length);
+            c.Estado &= ~1u; c.Grabado = 0;
+            Marshal.StructureToPtr(c, cabeceras[turno], false);
+            Ver(waveInAddBuffer(h, cabeceras[turno], Tam));
+            turno = (turno + 1) % Cuantos;
+            return b;
+        }
+        public static double Volumen(byte[] b) {
+            double s = 0; int n = b.Length / 2;
+            for (int i = 0; i < n; i++) { double x = BitConverter.ToInt16(b, i * 2); s += x * x; }
+            return n == 0 ? 0 : Math.Sqrt(s / n);
+        }
+        public void Cerrar() {
+            if (h == IntPtr.Zero) return;
+            waveInReset(h);
+            for (int i = 0; i < Cuantos; i++) if (cabeceras[i] != IntPtr.Zero) waveInUnprepareHeader(h, cabeceras[i], Tam);
+            waveInClose(h);
+            h = IntPtr.Zero;
+            for (int i = 0; i < Cuantos; i++) { Marshal.FreeHGlobal(cabeceras[i]); Marshal.FreeHGlobal(datos[i]); cabeceras[i] = datos[i] = IntPtr.Zero; }
+        }
+    }
+}
+'@
+}
+
+# A partir de qué volumen se considera voz: tres veces el ruido de fondo (la décima parte más silenciosa).
+function Get-LimiteVoz($Volumenes) {
+    $orden = @($Volumenes | Sort-Object)
+    return [Math]::Max(120, 3 * $orden[[int][Math]::Floor($orden.Count / 10)])
+}
+
+# ¿Ha terminado de hablar? Hace falta haber oído voz y después $Pausa segundos de silencio.
+function Test-Callado($Volumenes, [double]$Pausa) {
+    $n = $Volumenes.Count
+    if ($n -lt 5) { return $false }
+    $limite = Get-LimiteVoz $Volumenes
+    $voz = 0; $ultimo = -1
+    for ($i = 0; $i -lt $n; $i++) { if ($Volumenes[$i] -gt $limite) { $voz++; $ultimo = $i } }
+    # Ocho segundos sin que nadie diga nada. Si suena fuerte puede ser alguien que habla sin pausas: no se corta.
+    if ($voz -lt 3) { return $n -ge 80 -and ($Volumenes | Measure-Object -Maximum).Maximum -lt 500 }
+    return ($n - 1 - $ultimo) -ge 10 * $Pausa
+}
+
+function Open-Grabador {
+    Initialize-Grabador
+    for ($vez = 1; ; $vez++) {
+        $g = New-Object VozFreefall.Grabador
+        try { $g.Abrir(); return $g }
+        catch {
+            $g.Cerrar()
+            if ($vez -ge 4) { throw }
+            Start-Sleep -Milliseconds 250   # el micrófono puede tardar un poco en quedar libre
+        }
+    }
+}
+
+function Write-Wav([string]$Archivo, [byte[]]$Datos, [int]$Desde, [int]$Largo) {
+    $f = New-Object IO.BinaryWriter ([IO.File]::Create($Archivo))
+    try {
+        $f.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $f.Write([int](36 + $Largo)); $f.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+        $f.Write([int]16); $f.Write([int16]1); $f.Write([int16]1); $f.Write([int]16000); $f.Write([int]32000); $f.Write([int16]2); $f.Write([int16]16)
+        $f.Write([Text.Encoding]::ASCII.GetBytes('data')); $f.Write([int]$Largo); $f.Write($Datos, $Desde, $Largo)
+    }
+    finally { $f.Close() }
+}
+
+# Graba hasta que se deja de hablar, se pulsa Intro o se acaba el tiempo.
+function Save-VozViva($Grabador, [string]$Archivo, [int]$Segundos) {
+    $pausa = if ($Segundos -ge 30) { 3.5 } elseif ($Segundos -le 6) { 1.5 } else { 2 }   # un trabajo largo se piensa más
+    $todo = New-Object IO.MemoryStream
+    $volumenes = New-Object 'Collections.Generic.List[double]'
+    try {
+        Invoke-Pitido
+        Start-Sleep -Milliseconds 100
+        while ($null -ne $Grabador.Leer()) { }   # tirar el pitido
+        Write-Host "ESCUCHANDO... di la orden. Al callarte se envía sola (máximo $Segundos segundos)." -ForegroundColor Red
+        $reloj = [Diagnostics.Stopwatch]::StartNew()
+        while ((Read-Tecla) -ne 'Enter') {
+            $trozo = $Grabador.Leer()
+            if ($null -eq $trozo) {
+                if ($reloj.Elapsed.TotalSeconds -gt 3) { $script:UsaGrabador = $false; throw 'El micrófono ha dejado de responder. Prueba otra vez.' }
+                Start-Sleep -Milliseconds 25
+                continue
+            }
+            $reloj.Restart()
+            $todo.Write($trozo, 0, $trozo.Length)
+            $volumenes.Add([VozFreefall.Grabador]::Volumen($trozo))
+            if ($volumenes.Count -ge 10 * $Segundos -or (Test-Callado $volumenes $pausa)) { break }
+        }
+    }
+    finally { $Grabador.Cerrar() }
+    Write-Wav $Archivo $todo.ToArray() 0 ([int]$todo.Length)
+}
+
 # Deja en la grabación solo el trozo con voz: con mucho silencio, Gemini a veces cree que no se ha dicho nada.
 # $Desde = segundos del principio que sobran (el pitido). Si no distingue la voz, deja el audio entero.
 function Compress-Voz([string]$Archivo, [double]$Desde) {
@@ -299,7 +437,7 @@ function Compress-Voz([string]$Archivo, [double]$Desde) {
     }
     $orden = @($vol[$inicio..($trozos - 1)] | Sort-Object)
     if ($orden[-1] -lt 60) { throw 'El micrófono casi no ha captado sonido. Comprueba que no esté silenciado y que Windows use el micrófono correcto.' }
-    $limite = [Math]::Max(120, 3 * $orden[[int][Math]::Floor($orden.Count / 10)])   # tres veces el ruido de fondo
+    $limite = Get-LimiteVoz $orden
     $con = @($inicio..($trozos - 1) | Where-Object { $vol[$_] -gt $limite })
     if ($con.Count -lt 3) { Write-Host '  No distingo bien tu voz del ruido; envío todo el audio.'; return }
 
@@ -307,17 +445,21 @@ function Compress-Voz([string]$Archivo, [double]$Desde) {
     $a = [Math]::Max($inicio, $con[0] - 5) * 3200
     $z = [Math]::Min($trozos, $con[-1] + 6) * 3200
     Write-Host ('  Voz: {0:N1} segundos.' -f (($z - $a) / 32000))
-    $f = New-Object IO.BinaryWriter ([IO.File]::Create($Archivo))
-    try {
-        $f.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $f.Write([int](36 + $z - $a)); $f.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
-        $f.Write([int]16); $f.Write([int16]1); $f.Write([int16]1); $f.Write([int]16000); $f.Write([int]32000); $f.Write([int16]2); $f.Write([int16]16)
-        $f.Write([Text.Encoding]::ASCII.GetBytes('data')); $f.Write([int]($z - $a)); $f.Write($b, $datos + $a, $z - $a)
-    }
-    finally { $f.Close() }
+    Write-Wav $Archivo $b ($datos + $a) ($z - $a)
 }
 
 function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
     if ($Segundos -gt $MaxSegundos) { $MaxSegundos = $Segundos }   # solo mientras dura esta grabación
+    if ($script:UsaGrabador) {
+        $grabador = $null
+        try { $grabador = Open-Grabador }
+        catch { $script:UsaGrabador = $false; Write-Host "  Aquí no puedo saber cuándo te callas: $($_.Exception.Message)" -ForegroundColor Yellow }
+        if ($grabador) {
+            Save-VozViva $grabador $Archivo $Segundos
+            Compress-Voz $Archivo 0
+            return
+        }
+    }
     [void](Invoke-Mci 'open new type waveaudio alias vozff')
     try {
         [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
