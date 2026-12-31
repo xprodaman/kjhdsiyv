@@ -6,7 +6,7 @@
 #>
 param(
     [string]$App = '',
-    [string[]]$Modelos = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-flash-latest'),
+    [string[]]$Modelos = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-transcribe', 'gemini-3-flash-preview', 'gemini-flash-latest'),
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
     [int]$EsperaSegundos = 20
@@ -101,29 +101,41 @@ function ConvertTo-Frase([string]$Archivo, [string]$Clave) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($cuerpo)
 
     $ultimo = ''
-    foreach ($modelo in $Modelos) {
-        Write-Host "  Preguntando a $modelo (máximo $EsperaSegundos segundos)..."
-        try {
-            $r = Invoke-RestMethod -Method Post -TimeoutSec $EsperaSegundos -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $bytes `
-                -Uri "https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent"
+    $pendientes = $Modelos
+    foreach ($pausa in 0, 3, 8) {
+        if ($pausa) {
+            Write-Host "  Espero $pausa segundos y lo intento otra vez..."
+            Start-Sleep -Seconds $pausa
         }
-        catch {
-            $estado = 0
-            $motivo = $_.Exception.Message   # dentro de switch, $_ es otra cosa
-            if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $estado = [int]$_.Exception.Response.StatusCode }
-            if ($estado -in 400, 401, 403) { throw "Gemini ha rechazado la petición ($estado). Revisa que la clave sea correcta." }
-            # Cualquier otro fallo puede ser solo de este modelo: probar el siguiente.
-            $ultimo = switch ($estado) {
-                404 { 'modelo no disponible para tu clave (404)' }
-                429 { 'límite de uso alcanzado (429)' }
-                0 { "sin respuesta: $motivo" }
-                default { "error de Gemini ($estado)" }
+        $ocupados = @()   # solo se reintentan los modelos con un fallo pasajero
+        foreach ($modelo in $pendientes) {
+            Write-Host "  Preguntando a $modelo (máximo $EsperaSegundos segundos)..."
+            try {
+                $r = Invoke-RestMethod -Method Post -TimeoutSec $EsperaSegundos -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $bytes `
+                    -Uri "https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent"
             }
-            Write-Host "  $ultimo" -ForegroundColor Yellow
-            continue
+            catch {
+                $estado = 0
+                $motivo = $_.Exception.Message   # dentro de switch, $_ es otra cosa
+                if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $estado = [int]$_.Exception.Response.StatusCode }
+                if ($estado -in 401, 403 -or ($estado -eq 400 -and "$($_.ErrorDetails.Message)" -match 'API.?key')) { throw "Gemini ha rechazado la petición ($estado). Revisa que la clave sea correcta." }
+                # Cualquier otro fallo puede ser solo de este modelo: probar el siguiente.
+                $ultimo = switch ($estado) {
+                    404 { 'modelo no disponible para tu clave (404)' }
+                    503 { 'Gemini está saturado ahora mismo (503)' }
+                    429 { 'límite de uso alcanzado (429)' }
+                    0 { "sin respuesta: $motivo" }
+                    default { "error de Gemini ($estado)" }
+                }
+                Write-Host "  $ultimo" -ForegroundColor Yellow
+                if ($estado -in 429, 500, 503) { $ocupados += $modelo }
+                continue
+            }
+            $partes = @($r.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
+            return (@($partes | ForEach-Object { $_.text }) -join ' ')
         }
-        $partes = @($r.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
-        return (@($partes | ForEach-Object { $_.text }) -join ' ')
+        if (-not $ocupados) { break }
+        $pendientes = $ocupados
     }
     throw "Gemini no ha contestado. Último aviso: $ultimo"
 }
