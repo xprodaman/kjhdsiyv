@@ -91,7 +91,7 @@ function Get-ClaveGemini {
 
 function Invoke-Mci([string]$Orden) {
     if (-not ('VozFreefall.Mci' -as [type])) {
-        Add-Type -Namespace VozFreefall -Name Mci -MemberDefinition @'
+        Add-Type -IgnoreWarnings -Namespace VozFreefall -Name Mci -MemberDefinition @'
 [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
 public static extern int mciSendString(string command, System.Text.StringBuilder buffer, int size, IntPtr callback);
 [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
@@ -278,7 +278,7 @@ function Start-Grabacion {
 # Graba del micrófono en trozos de una décima de segundo, para poder saber cuándo se deja de hablar.
 function Initialize-Grabador {
     if ('VozFreefall.Grabador' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    Add-Type -IgnoreWarnings -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace VozFreefall {
@@ -619,7 +619,7 @@ function Wait-Activacion($Oido) {
 function Test-Escape {
     try {
         if (-not ('VozFreefall.Teclas' -as [type])) {
-            Add-Type -Namespace VozFreefall -Name Teclas -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int tecla);'
+            Add-Type -IgnoreWarnings -Namespace VozFreefall -Name Teclas -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int tecla);'
         }
         return ([VozFreefall.Teclas]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0
     }
@@ -709,7 +709,7 @@ Acciones posibles ("accion"):
 - "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria" (cuánta se usa y qué gasta más), "bateria", "encendido" (cuánto lleva), "windows" (versión de Windows), "equipo" (nombre, procesador, memoria y gráfica) o "red" (conexión y dirección IP). Es lo más rápido y fiable: úsala siempre que sirva, en vez de abrir un programa.
 - Para cualquier página de Configuración de Windows usa "abrir" con "proceso" "SystemSettings", "nombres" ["Configuración"] y en "web" su dirección, por ejemplo "ms-settings:display", "ms-settings:sound", "ms-settings:bluetooth", "ms-settings:about" o "ms-settings:" para el inicio.
 - "sistema": hace algo de Windows que el agente no puede: "bloquear" (la pantalla), "escritorio" (minimiza todo), "subir" o "bajar" (volumen), "silencio" (lo quita o lo pone), "pausa" (pausa o reproduce la música o el vídeo), "siguiente" o "anterior" (canción).
-- "raton": mueve la flecha del ratón, hace clic donde esté o gira la rueda, a ciegas y en cualquier parte de la pantalla. Úsala solo si el usuario habla de la flecha, el ratón o un clic sin decir en qué. Para pulsar algo concreto de un programa usa "orden".
+- "raton": mueve la flecha del ratón, hace clic donde esté o gira la rueda, a ciegas y en cualquier parte de la pantalla. Úsala siempre que el usuario hable de la flecha, el ratón, el cursor o un clic sin decir en qué; sí puedes hacerlo, no respondas que no. Para pulsar algo concreto de un programa usa "orden".
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
@@ -728,7 +728,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
 - "consulta": cuál, en "consulta".
 - "sistema": cuál, en "sistema".
-- "raton": en "raton", lista de gestos en orden, solo los pedidos. Gestos: "arriba", "abajo", "izquierda", "derecha", "centro", "esquina-arriba-izquierda", "esquina-arriba-derecha", "esquina-abajo-izquierda", "esquina-abajo-derecha", "clic", "doble-clic", "clic-derecho", "rueda-abajo", "rueda-arriba". A los de mover y a la rueda se les puede añadir " poco" o " mucho". Ejemplo: ["derecha mucho", "clic"].
+- "raton": en "raton", lista de gestos en orden, solo los pedidos. Gestos: "arriba", "abajo", "izquierda", "derecha", "centro", "esquina-arriba-izquierda", "esquina-arriba-derecha", "esquina-abajo-izquierda", "esquina-abajo-derecha", "clic", "doble-clic", "clic-derecho", "rueda-abajo", "rueda-arriba". A los de mover y a la rueda se les puede añadir " poco" o " mucho". Ejemplo: ["derecha mucho", "clic"]. Si no dice hacia dónde moverlo, usa ["centro"].
 - "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
 - "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
 - "modelo": en "modelo": "gemini", "ollama" (la local, la de este PC) o "auto" (automático).
@@ -939,7 +939,7 @@ function Get-ConVentana([string]$Proceso) {
 # Freefall solo puede manejar ventanas visibles: si el programa está minimizado, lo saca.
 function Show-Programa([string]$Proceso) {
     if (-not ('VozFreefall.Ventana' -as [type])) {
-        Add-Type -Namespace VozFreefall -Name Ventana -MemberDefinition @'
+        Add-Type -IgnoreWarnings -Namespace VozFreefall -Name Ventana -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr ventana);
 [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr ventana, int orden);
 '@
@@ -1085,7 +1085,7 @@ function Edit-Palabra([string]$Propuesta) {
 
 function Initialize-Sistema {
     if (-not ('VozFreefall.Sistema' -as [type])) {
-        Add-Type -Namespace VozFreefall -Name Sistema -MemberDefinition @'
+        Add-Type -IgnoreWarnings -Namespace VozFreefall -Name Sistema -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool LockWorkStation();
 [DllImport("user32.dll")] public static extern void keybd_event(byte tecla, byte codigo, uint opciones, UIntPtr extra);
 '@
@@ -1118,7 +1118,7 @@ $AccionesSistema = @{
 
 function Initialize-Raton {
     if (-not ('VozFreefall.Raton' -as [type])) {
-        Add-Type -Namespace VozFreefall -Name Raton -MemberDefinition @'
+        Add-Type -IgnoreWarnings -Namespace VozFreefall -Name Raton -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential)] public struct Punto { public int X; public int Y; }
 [DllImport("user32.dll")] static extern bool GetCursorPos(out Punto p);
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -1142,6 +1142,8 @@ function Move-Raton([int]$X, [int]$Y) {
         [void][VozFreefall.Raton]::SetCursorPos([int]($d[0] + ($X - $d[0]) * $i / 20), [int]($d[1] + ($Y - $d[1]) * $i / 20))
         Start-Sleep -Milliseconds 15
     }
+    $fin = [VozFreefall.Raton]::Donde()
+    if ([Math]::Abs($fin[0] - $X) -gt 30 -or [Math]::Abs($fin[1] - $Y) -gt 30) { throw 'Windows no me deja mover la flecha ahora. Puede que otro programa controle el ratón.' }
 }
 
 # No se hace clic en consolas ni en las demás ventanas prohibidas: pararía el script o daría acceso a todo el PC.
