@@ -15,7 +15,8 @@ param(
     [int]$EsperaSegundos = 12,
     [string[]]$Palabras = @('carata', 'karata', 'karate'),
     [double]$Confianza = 0.5,        # para "oye carata"
-    [double]$ConfianzaCorta = 0.8    # para "carata" a secas, que se confunde más
+    [double]$ConfianzaCorta = 0.8,   # para "carata" a secas, que se confunde más
+    [double]$ParecidoMinimo = 0.5    # segunda comprobación, con el dictado de Windows
 )
 
 $ErrorActionPreference = 'Stop'
@@ -168,6 +169,7 @@ function New-Oido {
             Sort-Object { if ($_.Culture.Name -like 'es*') { 0 } elseif ($_.Culture.Name -like 'en*') { 1 } else { 2 } } |
             Select-Object -First 1
         if (-not $info) { throw 'Windows no tiene instalado el reconocimiento de voz.' }
+        $script:Reconocedor = $info
         $oido = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
         $opciones = New-Object System.Speech.Recognition.Choices (, [string[]](@($Palabras | ForEach-Object { "oye $_" }) + $Palabras + $Parecidas))
         $frase = New-Object System.Speech.Recognition.GrammarBuilder
@@ -195,6 +197,48 @@ function Stop-Oido($Oido) {
     $Oido.Dispose()
 }
 
+# Parecido entre dos textos, de 0 a 1 (distancia de Levenshtein, sin espacios ni signos).
+function Get-Parecido([string]$A, [string]$B) {
+    $a1 = $A.ToLowerInvariant() -replace '[\W_]', ''
+    $b1 = $B.ToLowerInvariant() -replace '[\W_]', ''
+    if (-not $a1 -or -not $b1) { return 0.0 }
+    $fila = 0..$b1.Length
+    for ($i = 1; $i -le $a1.Length; $i++) {
+        $nueva = @($i) + @(0) * $b1.Length
+        for ($j = 1; $j -le $b1.Length; $j++) {
+            $coste = [int]($a1[$i - 1] -ne $b1[$j - 1])
+            $nueva[$j] = [Math]::Min([Math]::Min($nueva[$j - 1] + 1, $fila[$j] + 1), $fila[$j - 1] + $coste)
+        }
+        $fila = $nueva
+    }
+    return 1 - $fila[$b1.Length] / [Math]::Max($a1.Length, $b1.Length)
+}
+
+# Dictado libre de Windows, en este PC, sobre el sonido que ha activado la palabra clave.
+function Get-Dictado($Resultado) {
+    $motor = New-Object System.Speech.Recognition.SpeechRecognitionEngine $script:Reconocedor
+    $sonido = New-Object System.IO.MemoryStream
+    try {
+        $Resultado.Audio.WriteToWaveStream($sonido)
+        $sonido.Position = 0
+        $motor.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+        $motor.SetInputToWaveStream($sonido)
+        return [string]$motor.Recognize().Text
+    }
+    finally { $motor.Dispose(); $sonido.Dispose() }
+}
+
+# Segunda comprobación. El primer reconocedor solo conoce unas pocas frases y encaja cualquier ruido
+# en la más parecida; el dictado libre puede oír cualquier cosa, y así se ve si de verdad se parecía.
+function Confirm-Palabra($Resultado) {
+    try { $dictado = Get-Dictado $Resultado }
+    catch { return $true }   # si este PC no puede dictar, vale la primera comprobación
+    $parecido = Get-Parecido $dictado $Resultado.Text
+    if ($parecido -ge $ParecidoMinimo) { return $true }
+    Write-Host "  Falsa alarma: sonaba más a '$dictado' ($([int](100 * $parecido))%, hace falta $([int](100 * $ParecidoMinimo))%)." -ForegroundColor DarkGray
+    return $false
+}
+
 # Mira lo que Windows ha oído desde la última vez. $true si era la palabra clave.
 function Test-Palabra {
     foreach ($e in @(Get-Event | Where-Object { $_.SourceIdentifier -like 'vozff.*' })) {
@@ -204,6 +248,7 @@ function Test-Palabra {
         if ($e.SourceIdentifier -eq 'vozff.oido' -and $r.Text -notin $Parecidas) {
             $minimo = if ($r.Text -like 'oye *') { $Confianza } else { $ConfianzaCorta }
             if ($r.Confidence -ge $minimo) {
+                if (-not (Confirm-Palabra $r)) { continue }
                 Write-Host "  Palabra clave oída: $($r.Text) (parecido $parecido%)." -ForegroundColor Green
                 return $true
             }
