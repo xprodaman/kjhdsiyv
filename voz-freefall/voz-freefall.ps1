@@ -267,7 +267,7 @@ function Start-Grabacion {
     return $false
 }
 
-function Save-Voz([string]$Archivo, [int]$Segundos = 6) {
+function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
     if ($Segundos -gt $MaxSegundos) { $MaxSegundos = $Segundos }   # solo mientras dura esta grabación
     [void](Invoke-Mci 'open new type waveaudio alias vozff')
     try {
@@ -760,7 +760,7 @@ function Read-Palabra {
     Write-Aviso '¿Qué palabra quieres? Dila después del pitido.' 'Cyan'
     $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
     try {
-        Save-Voz $wav
+        Save-Voz $wav 6
         $peticion = New-Peticion 'El usuario dice qué palabra o frase corta quiere usar para activar su asistente de voz. Puede ser inventada: escríbela tal como suena en español. Responde solo con JSON: {"palabra": "..."}, sin "hola" ni otras palabras de relleno. Si no se oye ninguna, {"palabra": ""}.' ([IO.File]::ReadAllBytes($wav))
         foreach ($modelo in @(Get-Libres ($ModelosPlan + $ModelosListos))) {
             try { return [string](ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave $EsperaSegundos)).palabra } catch { continue }
