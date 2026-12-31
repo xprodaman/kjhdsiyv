@@ -39,6 +39,7 @@ $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al gr
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
 $Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'hola', 'hola para', 'hola nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
+$ArchivoVoz = Join-Path $PSScriptRoot 'voz.json'           # voz y velocidad elegidas
 $ArchivoPalabra = Join-Path $PSScriptRoot 'palabra.txt'   # la palabra clave elegida por voz; bórralo para volver a "carata"
 
 function Find-Freefall([string]$Ruta) {
@@ -119,19 +120,85 @@ function Invoke-Pitido {
     catch { [Console]::Beep(880, 150) }
 }
 
-# Dice el texto con la voz de Windows, en español si la hay. Si no puede, sigue en silencio.
+# Voces en español instaladas: las clásicas de Windows y las más nuevas (OneCore), sin repetir.
+function Get-Voces {
+    $vistas = @{}
+    foreach ($clave in 'Speech', 'Speech_OneCore') {
+        try {
+            $cat = New-Object -ComObject SAPI.SpObjectTokenCategory
+            $cat.SetId("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\$clave\Voices", $false)
+            foreach ($t in $cat.EnumerateTokens()) {
+                $idioma = [Convert]::ToInt32(($t.GetAttribute('Language') -split ';')[0], 16)
+                $nombre = ($t.GetDescription() -split ' - ')[0] -replace ' Desktop$', ''
+                if (($idioma -band 0x3FF) -ne 0x0A -or $vistas[$nombre]) { continue }   # 0x0A = español de cualquier país
+                $vistas[$nombre] = $true
+                [pscustomobject]@{ Nombre = $nombre; Hombre = $t.GetAttribute('Gender') -eq 'Male'; Token = $t }
+            }
+        }
+        catch { continue }   # esa familia de voces no está en este PC
+    }
+}
+
+function New-MotorVoz { New-Object -ComObject SAPI.SpVoice }
+
+function Initialize-Voz {
+    $script:Voz = New-MotorVoz
+    $script:Voces = @(Get-Voces)
+    $script:VozNombre = ''
+    $elegida = $null
+    if (Test-Path -LiteralPath $ArchivoVoz) {
+        try {
+            $a = Get-Content -LiteralPath $ArchivoVoz -Raw -Encoding UTF8 | ConvertFrom-Json
+            $script:Voz.Rate = [Math]::Max(-6, [Math]::Min(6, [int]$a.velocidad))
+            $elegida = $script:Voces | Where-Object { $_.Nombre -eq $a.nombre } | Select-Object -First 1
+        }
+        catch { Write-Host 'No he podido leer los ajustes de voz; uso los normales.' -ForegroundColor Yellow }
+    }
+    if (-not $elegida) { $elegida = $script:Voces | Select-Object -First 1 }
+    if ($elegida) { Set-Voz $elegida }
+}
+
+function Set-Voz($Elegida) {
+    $script:Voz.Voice = $Elegida.Token
+    $script:VozNombre = $Elegida.Nombre
+}
+
+# Dice el texto con la voz de Windows. Si no puede, sigue en silencio.
 function Invoke-Voz([string]$Texto) {
     if ($Mudo -or -not $Texto) { return }
     try {
-        if (-not $script:Voz) {
-            Add-Type -AssemblyName System.Speech
-            $script:Voz = New-Object System.Speech.Synthesis.SpeechSynthesizer
-            $es = $script:Voz.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es*' } | Select-Object -First 1
-            if ($es) { $script:Voz.SelectVoice($es.VoiceInfo.Name) }
-        }
-        $script:Voz.Speak($Texto)
+        if (-not $script:Voz) { Initialize-Voz }
+        [void]$script:Voz.Speak($Texto, 16)   # 16 = texto normal, no XML
     }
     catch { $script:Mudo = $true; Write-Host "La voz de Windows no está disponible: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
+# Cambia la voz o su velocidad y lo guarda.
+function Edit-Voz([string]$Cambio) {
+    if (-not $script:Voz) { Initialize-Voz }
+    if ($Cambio -in 'rapida', 'lenta', 'normal') {
+        $v = switch ($Cambio) { 'rapida' { $script:Voz.Rate + 2 } 'lenta' { $script:Voz.Rate - 2 } 'normal' { 0 } }
+        $script:Voz.Rate = [Math]::Max(-6, [Math]::Min(6, $v))
+    }
+    else {
+        $posibles = @($script:Voces)
+        if ($Cambio -eq 'hombre') { $posibles = @($posibles | Where-Object { $_.Hombre }) }
+        if ($Cambio -eq 'mujer') { $posibles = @($posibles | Where-Object { -not $_.Hombre }) }
+        $otras = @($posibles | Where-Object { $_.Nombre -ne $script:VozNombre })
+        if (-not $otras) {
+            Write-Host '  Para añadir voces: Configuración > Hora e idioma > Voz > Administrar voces > Agregar voces.' -ForegroundColor Yellow
+            throw 'No tengo otra voz así instalada en este ordenador. Te he escrito cómo añadir más.'
+        }
+        # La siguiente de la lista, para poder ir probándolas todas.
+        $nombres = @($script:Voces | ForEach-Object { $_.Nombre })
+        $aqui = [Array]::IndexOf($nombres, $script:VozNombre)
+        $sig = $otras | Where-Object { [Array]::IndexOf($nombres, $_.Nombre) -gt $aqui } | Select-Object -First 1
+        if (-not $sig) { $sig = $otras[0] }
+        Set-Voz $sig
+    }
+    @{ nombre = $script:VozNombre; velocidad = [int]$script:Voz.Rate } | ConvertTo-Json | Set-Content -LiteralPath $ArchivoVoz -Encoding UTF8
+    Add-Historial "Hecho: voz del asistente cambiada ($Cambio). Ahora es $($script:VozNombre)."
+    Write-Aviso 'Ahora hablo así. ¿Te gusta?' 'Green'
 }
 
 # Escribe un aviso y lo dice en voz alta.
@@ -406,6 +473,7 @@ Acciones posibles ("accion"):
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
+- "voz": cambia la voz con la que habla el asistente o su velocidad.
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
@@ -418,6 +486,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
 - "consulta": cuál, en "consulta".
 - "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
+- "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
 - "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
@@ -667,6 +736,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
         return
     }
     if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
+    if ($accion -eq 'voz') { Edit-Voz ([string]$Plan.voz); return }
     if ($accion -eq 'palabra') { Edit-Palabra ([string]$Plan.palabra); return }
     if ($accion -notin 'abrir', 'cerrar', 'orden') { Write-Aviso 'No he oído ninguna orden.'; return }
 
