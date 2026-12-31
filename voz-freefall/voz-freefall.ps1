@@ -11,9 +11,13 @@ param(
     [string]$App = '',
     [switch]$Prueba,
     [switch]$Mudo,                   # sin respuestas habladas
-    [string[]]$Modelos = @('gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-flash-latest'),
-    # Para entender la orden y decidir los pasos, los más listos. Los de arriba, más rápidos, confirman la palabra clave.
-    [string[]]$ModelosPlan = @('gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'),
+    # Con la clave gratuita, los Flash-Lite permiten muchas más peticiones al día que los demás, y el límite va por modelo.
+    # Este confirma la palabra clave:
+    [string[]]$Modelos = @('gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'),
+    # Estos entienden la orden:
+    [string[]]$ModelosPlan = @('gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'),
+    # Más listos, pero con muy pocas peticiones gratis: solo si los anteriores no contestan o un paso ha fallado.
+    [string[]]$ModelosListos = @('gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.6-flash'),
     [int]$MaxPasos = 5,
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
@@ -453,7 +457,7 @@ function Get-Abiertos {
 }
 
 # Gemini decide el siguiente paso. Con audio es una orden nueva; sin audio sigue con la que estaba en marcha.
-function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual) {
+function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual, [switch]$Listo) {
     $wav = $null
     if ($Archivo) { $wav = [IO.File]::ReadAllBytes($Archivo) }
     if ($wav) { $tarea = 'El audio es una orden nueva del usuario. Puede haber ruido o palabras mal pronunciadas: deduce lo que quiere decir (por ejemplo, "abre el trono" es "abre Chrome").' }
@@ -502,7 +506,8 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
     $bytes = New-Peticion $instruccion $wav
 
     $ultimo = ''
-    $pendientes = @(Get-Libres $ModelosPlan)
+    $lista = if ($Listo) { $ModelosListos + $ModelosPlan } else { $ModelosPlan + $ModelosListos }
+    $pendientes = @(Get-Libres $lista)
     foreach ($pausa in 0, 3, 8) {
         if ($pausa) {
             Write-Host "  Espero $pausa segundos y lo intento otra vez..."
@@ -528,11 +533,12 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
                     default { "error de Gemini ($estado)" }
                 }
                 Write-Host "  $ultimo" -ForegroundColor Yellow
-                if ($estado -eq 429) { $script:Descanso[$modelo] = (Get-Date).AddMinutes(2) }
+                # Que descanse antes de volver a probarlo, para no perder tiempo en cada orden.
+                $minutos = switch ($estado) { 404 { 1440 } 429 { 2 } default { 1 } }
+                $script:Descanso[$modelo] = (Get-Date).AddMinutes($minutos)
                 if ($estado -in 429, 500, 503) { $ocupados += $modelo }
                 continue
             }
-            $script:ModelosPlan = @($modelo) + @($ModelosPlan | Where-Object { $_ -ne $modelo })   # la próxima vez, primero el que contesta
             try { return (ConvertFrom-Gemini $r) }
             catch { throw 'Gemini ha contestado algo que no entiendo. Prueba otra vez.' }
         }
@@ -727,7 +733,7 @@ function Read-Palabra {
     try {
         Save-Voz $wav
         $peticion = New-Peticion 'El usuario dice qué palabra o frase corta quiere usar para activar su asistente de voz. Puede ser inventada: escríbela tal como suena en español. Responde solo con JSON: {"palabra": "..."}, sin "hola" ni otras palabras de relleno. Si no se oye ninguna, {"palabra": ""}.' ([IO.File]::ReadAllBytes($wav))
-        foreach ($modelo in $ModelosPlan) {
+        foreach ($modelo in @(Get-Libres ($ModelosPlan + $ModelosListos))) {
             try { return [string](ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave $EsperaSegundos)).palabra } catch { continue }
         }
         throw 'Gemini no ha contestado. Prueba más tarde.'
@@ -826,7 +832,7 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
         }
         if ($paso -ge $MaxPasos) { Write-Aviso 'Lo he intentado varias veces y no he podido terminar.' 'Yellow'; return }
         if ($script:Resultado -eq 'fallo') { Write-Aviso 'No ha salido. Busco otra forma.' 'Yellow' }
-        $plan = Get-Plan '' $Clave $script:Programa
+        $plan = Get-Plan '' $Clave $script:Programa -Listo:($script:Resultado -eq 'fallo')
     }
 }
 
