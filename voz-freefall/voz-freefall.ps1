@@ -676,6 +676,7 @@ function Get-Abiertos {
 # Gemini decide el siguiente paso. Con audio es una orden nueva; sin audio sigue con la que estaba en marcha.
 $TareaSeguir = 'No hay audio: sigue con la última orden del historial. Mira qué se ha hecho y qué ha fallado, y decide el siguiente paso. Si algo ha fallado, prueba de otra forma, no repitas lo mismo. Si ya está cumplida o no se puede, usa "fin".'
 
+# Lo que no cambia va primero: así Ollama no tiene que volver a leerlo en cada orden.
 function Get-Instruccion([string]$tarea, [string]$Actual) {
     if (-not $Actual) { $Actual = 'ninguno' }
     $pasado = '(vacío)'
@@ -693,14 +694,6 @@ Trabajo largo en curso (paso $($script:Paso) de $MaxPasosLargo): $($script:Tarea
     }
     $instruccion = @"
 Eres un asistente que maneja un PC con Windows para un usuario que habla español. Piensa qué quiere conseguir, aunque lo diga de forma vaga, incompleta o incorrecta, y elige el paso más directo y seguro. Usa el historial para entender referencias como "ciérralo", "el otro" o "hazlo otra vez".
-$tarea
-$largo
-Situación:
-- Fecha y hora: $(Get-Date -Format 'yyyy-MM-dd HH:mm')
-- Programa que se maneja ahora: $Actual
-- Programas con ventana abierta: $(Get-Abiertos)
-- Historial:
-$pasado
 
 Acciones posibles ("accion"):
 - "abrir": abre un programa o una web, o pasa a manejar un programa ya abierto. Puede llevar una "orden" para hacer dentro.
@@ -719,7 +712,7 @@ Acciones posibles ("accion"):
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
-Responde solo con un objeto JSON con estos campos (los que no hagan falta, vacíos):
+Responde solo con un objeto JSON con estos campos (solo los que hagan falta; los demás no los pongas):
 - "frase": lo que ha dicho el usuario, bien escrito.
 - "accion": una de las anteriores.
 - "nombres": en "abrir" y "cerrar", nombres del programa en el menú Inicio, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
@@ -736,6 +729,15 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
 - "largo": true si lo pedido necesita más de cinco pasos o el usuario dice que es un trabajo largo; si no, false.
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
+
+$tarea
+$largo
+Situación:
+- Fecha y hora: $(Get-Date -Format 'yyyy-MM-dd HH:mm')
+- Programa que se maneja ahora: $Actual
+- Programas con ventana abierta: $(Get-Abiertos)
+- Historial:
+$pasado
 "@
     return $instruccion
 }
