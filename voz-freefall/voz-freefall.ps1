@@ -509,6 +509,7 @@ Acciones posibles ("accion"):
 - "cerrar": cierra un programa entero, con todas sus ventanas y pestañas. Una sola pestaña o documento se cierra con "orden".
 - "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria" (cuánta se usa y qué gasta más), "bateria", "encendido" (cuánto lleva), "windows" (versión de Windows), "equipo" (nombre, procesador, memoria y gráfica) o "red" (conexión y dirección IP). Es lo más rápido y fiable: úsala siempre que sirva, en vez de abrir un programa.
 - Para cualquier página de Configuración de Windows usa "abrir" con "proceso" "SystemSettings", "nombres" ["Configuración"] y en "web" su dirección, por ejemplo "ms-settings:display", "ms-settings:sound", "ms-settings:bluetooth", "ms-settings:about" o "ms-settings:" para el inicio.
+- "sistema": hace algo de Windows que el agente no puede: "bloquear" (la pantalla), "escritorio" (minimiza todo), "subir" o "bajar" (volumen), "silencio" (lo quita o lo pone), "pausa" (pausa o reproduce la música o el vídeo), "siguiente" o "anterior" (canción).
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
@@ -525,6 +526,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "web": en "abrir", dirección https completa. Prefiere ir directo a la página o a la búsqueda (por ejemplo https://www.youtube.com/results?search_query=...) antes que hacerlo a mano. Usa Chrome si el usuario no nombra otro navegador.
 - "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
 - "consulta": cuál, en "consulta".
+- "sistema": cuál, en "sistema".
 - "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
 - "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
@@ -782,6 +784,48 @@ function Edit-Palabra([string]$Propuesta) {
     Write-Aviso "Cambiada. A partir de ahora di hola y la palabra nueva." 'Green'
 }
 
+function Initialize-Sistema {
+    if (-not ('VozFreefall.Sistema' -as [type])) {
+        Add-Type -Namespace VozFreefall -Name Sistema -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool LockWorkStation();
+[DllImport("user32.dll")] public static extern void keybd_event(byte tecla, byte codigo, uint opciones, UIntPtr extra);
+'@
+    }
+}
+
+function Send-TeclaSistema([byte]$Tecla, [int]$Veces = 1) {
+    foreach ($i in 1..$Veces) {
+        [VozFreefall.Sistema]::keybd_event($Tecla, 0, 1, [UIntPtr]::Zero)   # 1 = tecla multimedia
+        [VozFreefall.Sistema]::keybd_event($Tecla, 0, 3, [UIntPtr]::Zero)   # 3 = además, soltarla
+    }
+}
+
+function Lock-Pantalla {
+    if (-not [VozFreefall.Sistema]::LockWorkStation()) { throw 'Windows no me ha dejado bloquear la pantalla.' }
+    Start-Sleep -Seconds 2
+}
+
+# Acciones de Windows que Freefall no puede hacer. La lista es fija a propósito.
+$AccionesSistema = @{
+    bloquear  = @{ Que = 'Bloqueo la pantalla'; Hacer = { Lock-Pantalla } }
+    escritorio = @{ Que = 'Enseño el escritorio'; Hacer = { (New-Object -ComObject Shell.Application).MinimizeAll() } }
+    subir     = @{ Que = 'Subo el volumen'; Hacer = { Send-TeclaSistema 0xAF 5 } }
+    bajar     = @{ Que = 'Bajo el volumen'; Hacer = { Send-TeclaSistema 0xAE 5 } }
+    silencio  = @{ Que = 'Cambio el silencio'; Hacer = { Send-TeclaSistema 0xAD } }
+    pausa     = @{ Que = 'Pausa o reproducir'; Hacer = { Send-TeclaSistema 0xB3 } }
+    siguiente = @{ Que = 'Siguiente canción'; Hacer = { Send-TeclaSistema 0xB0 } }
+    anterior  = @{ Que = 'Canción anterior'; Hacer = { Send-TeclaSistema 0xB1 } }
+}
+
+# Con la pantalla bloqueada no se escucha: si no, cualquiera podría manejar el PC sin la contraseña.
+function Test-Bloqueado {
+    try {
+        $sesion = (Get-Process -Id $PID).SessionId
+        return [bool]@(Get-Process -Name LogonUI -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sesion })
+    }
+    catch { return $false }
+}
+
 # Hace un paso del plan, lo apunta en el historial y deja en $script:Resultado 'seguir', 'fallo' o 'parar'.
 function Invoke-Paso($Plan, [string]$Exe) {
     $script:Resultado = 'parar'
@@ -805,11 +849,17 @@ function Invoke-Paso($Plan, [string]$Exe) {
     if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
     if ($accion -eq 'voz') { Edit-Voz ([string]$Plan.voz); return }
     if ($accion -eq 'palabra') { Edit-Palabra ([string]$Plan.palabra); return }
-    if ($accion -notin 'abrir', 'cerrar', 'orden') { Write-Aviso 'No he oído ninguna orden.'; return }
+    $sistema = $null
+    if ($accion -eq 'sistema') {
+        $sistema = $AccionesSistema[[string]$Plan.sistema]
+        if (-not $sistema) { Write-Aviso 'Eso de Windows todavía no sé hacerlo.' 'Yellow'; return }
+    }
+    if ($accion -notin 'abrir', 'cerrar', 'orden', 'sistema') { Write-Aviso 'No he oído ninguna orden.'; return }
 
     $que = switch ($accion) {
         'abrir' { if ($orden) { "Abro ${nombre}: $orden" } else { "Abro $nombre" } }
         'cerrar' { "Cierro $nombre" }
+        'sistema' { $sistema.Que }
         'orden' { "En $($script:Programa): $orden" }
     }
     Write-Host "  $que $($Plan.web)" -ForegroundColor Cyan
@@ -823,7 +873,8 @@ function Invoke-Paso($Plan, [string]$Exe) {
             Write-Aviso 'Prueba terminada. No he tocado nada.'
             return
         }
-        if ($accion -eq 'cerrar') {
+        if ($sistema) { Initialize-Sistema; & $sistema.Hacer }
+        elseif ($accion -eq 'cerrar') {
             if ((Close-Programa $Plan) -eq $script:Programa) { $script:Programa = '' }
         }
         else {
@@ -892,7 +943,7 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
             $frase = Format-Frase ([string]$plan.frase)
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
             Add-Historial "Usuario: $frase"
-            if (($explicado -or $plan.largo -eq $true) -and $plan.accion -in 'abrir', 'cerrar', 'orden', 'consulta') {
+            if (($explicado -or $plan.largo -eq $true) -and $plan.accion -in 'abrir', 'cerrar', 'orden', 'consulta', 'sistema') {
                 $script:Tarea = $frase
                 Write-Aviso "Es un trabajo largo. Haré hasta $MaxPasosLargo pasos." 'Cyan'
                 Write-Host '  Para pararlo: Esc mientras cuento los 3 segundos, o Esc dos veces mientras trabaja Freefall.'
@@ -946,11 +997,17 @@ function Start-VozFreefall {
     $conPalabra = $true
     while ($true) {
         Write-Host ''
+        if (Test-Bloqueado) {
+            Write-Host 'Pantalla bloqueada: dejo de escuchar hasta que la desbloquees.' -ForegroundColor Yellow
+            while (Test-Bloqueado) { Start-Sleep -Seconds 1 }
+            Invoke-Voz 'Te escucho otra vez.'
+        }
         $oido = $null
         if ($conPalabra) { $oido = New-Oido; $conPalabra = [bool]$oido }
         if ($oido) { Write-Host "Di 'hola, $($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
         else { Write-Host 'Pulsa Intro para hablar (S = salir).' }
         if ((Wait-Activacion $oido) -eq 'salir') { return }
+        if (Test-Bloqueado) { continue }
         $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
         try {
             Save-Voz $wav
