@@ -7,10 +7,13 @@
 param(
     [string]$App = '',
     [string[]]$Modelos = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-flash-latest'),
-    [string]$Freefall = ''
+    [string]$Freefall = '',
+    [int]$MaxSegundos = 20,
+    [int]$EsperaSegundos = 20
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las peticiones en Windows PowerShell
 $SinVoz = 'SIN_VOZ'
 
 function Find-Freefall([string]$Ruta) {
@@ -60,13 +63,23 @@ public static extern bool mciGetErrorString(int code, System.Text.StringBuilder 
     }
 }
 
+# Espera a Intro o al límite de tiempo, para no enviar grabaciones enormes.
+function Wait-FinDeVoz {
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
+    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+    while ($reloj.Elapsed.TotalSeconds -lt $MaxSegundos) {
+        if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter') { return }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
 function Save-Voz([string]$Archivo) {
     Invoke-Mci 'open new type waveaudio alias vozff'
     try {
         Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2'
         Invoke-Mci 'record vozff'
-        Write-Host 'ESCUCHANDO... habla y pulsa Intro al terminar.' -ForegroundColor Red
-        [void](Read-Host)
+        Write-Host "ESCUCHANDO... habla y pulsa Intro al terminar (se para solo a los $MaxSegundos segundos)." -ForegroundColor Red
+        Wait-FinDeVoz
         Invoke-Mci 'stop vozff'
         Invoke-Mci "save vozff `"$Archivo`""
     }
@@ -87,23 +100,32 @@ function ConvertTo-Frase([string]$Archivo, [string]$Clave) {
     } | ConvertTo-Json -Depth 8
     $bytes = [Text.Encoding]::UTF8.GetBytes($cuerpo)
 
+    $ultimo = ''
     foreach ($modelo in $Modelos) {
+        Write-Host "  Preguntando a $modelo (máximo $EsperaSegundos segundos)..."
         try {
-            $r = Invoke-RestMethod -Method Post -TimeoutSec 60 -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $bytes `
+            $r = Invoke-RestMethod -Method Post -TimeoutSec $EsperaSegundos -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $bytes `
                 -Uri "https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent"
         }
         catch {
             $estado = 0
+            $motivo = $_.Exception.Message   # dentro de switch, $_ es otra cosa
             if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $estado = [int]$_.Exception.Response.StatusCode }
-            if ($estado -eq 404) { continue }   # este modelo no existe para la cuenta: probar el siguiente
             if ($estado -in 400, 401, 403) { throw "Gemini ha rechazado la petición ($estado). Revisa que la clave sea correcta." }
-            if ($estado -eq 429) { throw 'Has llegado al límite de uso de Gemini (429). Espera un poco.' }
-            throw "No he podido hablar con Gemini: $($_.Exception.Message)"
+            # Cualquier otro fallo puede ser solo de este modelo: probar el siguiente.
+            $ultimo = switch ($estado) {
+                404 { 'modelo no disponible para tu clave (404)' }
+                429 { 'límite de uso alcanzado (429)' }
+                0 { "sin respuesta: $motivo" }
+                default { "error de Gemini ($estado)" }
+            }
+            Write-Host "  $ultimo" -ForegroundColor Yellow
+            continue
         }
         $partes = @($r.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
         return (@($partes | ForEach-Object { $_.text }) -join ' ')
     }
-    throw 'Ninguno de los modelos de Gemini está disponible para tu clave. Prueba con -Modelos "nombre-del-modelo".'
+    throw "Gemini no ha contestado. Último aviso: $ultimo"
 }
 
 # Deja la frase en una sola línea y sin caracteres que Windows PowerShell pasa mal a un .exe.
