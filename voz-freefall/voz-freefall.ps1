@@ -1,7 +1,8 @@
 ﻿<#
   Voz para Freefall (Windows).
   Di "oye, carata", espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
-  La palabra la reconoce Windows en tu PC. Lo que dices tras el pitido va a Gemini, que decide
+  Windows escucha en tu PC. Cuando un sonido se parece a la palabra, ese trozo va a Gemini, que
+  confirma si lo era. Lo que dices tras el pitido también va a Gemini, que decide
   qué programa hace falta y qué hay que hacer en él. El script abre ese programa y le pasa la orden
   a freefall-windows, que solo puede actuar en un programa cada vez.
   Con -Prueba no se abre ni se toca nada: Freefall solo enseña lo que haría.
@@ -14,9 +15,11 @@ param(
     [int]$MaxSegundos = 20,
     [int]$EsperaSegundos = 12,
     [string[]]$Palabras = @('carata', 'karata', 'karate'),
+    [double]$ParecidoMinimo = 0.25,  # a partir de aquí se le pregunta a Gemini si era la palabra
+    # Solo si Gemini no contesta, decide el PC con estos dos:
     [double]$Confianza = 0.5,        # para "oye carata"
     [double]$ConfianzaCorta = 0.8,   # para "carata" a secas, que se confunde más
-    [double]$ParecidoMinimo = 0.5    # segunda comprobación, con el dictado de Windows
+    [int]$MaxPreguntasMinuto = 10    # tope de preguntas a Gemini sobre la palabra, para no gastar de más
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +27,7 @@ $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las 
 # Desde estos programas se puede hacer cualquier cosa en el PC: por voz no se abren.
 $Prohibidos = @('cmd', 'powershell', 'powershell_ise', 'pwsh', 'windowsterminal', 'wt', 'regedit', 'mmc', 'wscript', 'cscript', 'mshta', 'taskmgr')
 $Navegadores = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
+$script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
@@ -169,7 +173,6 @@ function New-Oido {
             Sort-Object { if ($_.Culture.Name -like 'es*') { 0 } elseif ($_.Culture.Name -like 'en*') { 1 } else { 2 } } |
             Select-Object -First 1
         if (-not $info) { throw 'Windows no tiene instalado el reconocimiento de voz.' }
-        $script:Reconocedor = $info
         $oido = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
         $opciones = New-Object System.Speech.Recognition.Choices (, [string[]](@($Palabras | ForEach-Object { "oye $_" }) + $Palabras + $Parecidas))
         $frase = New-Object System.Speech.Recognition.GrammarBuilder
@@ -197,46 +200,36 @@ function Stop-Oido($Oido) {
     $Oido.Dispose()
 }
 
-# Parecido entre dos textos, de 0 a 1 (distancia de Levenshtein, sin espacios ni signos).
-function Get-Parecido([string]$A, [string]$B) {
-    $a1 = $A.ToLowerInvariant() -replace '[\W_]', ''
-    $b1 = $B.ToLowerInvariant() -replace '[\W_]', ''
-    if (-not $a1 -or -not $b1) { return 0.0 }
-    $fila = 0..$b1.Length
-    for ($i = 1; $i -le $a1.Length; $i++) {
-        $nueva = @($i) + @(0) * $b1.Length
-        for ($j = 1; $j -le $b1.Length; $j++) {
-            $coste = [int]($a1[$i - 1] -ne $b1[$j - 1])
-            $nueva[$j] = [Math]::Min([Math]::Min($nueva[$j - 1] + 1, $fila[$j] + 1), $fila[$j - 1] + $coste)
-        }
-        $fila = $nueva
-    }
-    return 1 - $fila[$b1.Length] / [Math]::Max($a1.Length, $b1.Length)
+# Decide el PC solo, con el parecido que da Windows.
+function Test-Confianza($Resultado) {
+    $minimo = if ($Resultado.Text -like 'oye *') { $Confianza } else { $ConfianzaCorta }
+    return $Resultado.Confidence -ge $minimo
 }
 
-# Dictado libre de Windows, en este PC, sobre el sonido que ha activado la palabra clave.
-function Get-Dictado($Resultado) {
-    $motor = New-Object System.Speech.Recognition.SpeechRecognitionEngine $script:Reconocedor
+# Gemini escucha el trozo de sonido y dice si era la palabra clave. Si no puede contestar, decide el PC.
+function Confirm-Palabra($Resultado) {
+    $ahora = Get-Date
+    $script:Preguntas = @($script:Preguntas | Where-Object { ($ahora - $_).TotalSeconds -lt 60 })
+    if ($script:Preguntas.Count -ge $MaxPreguntasMinuto) { return (Test-Confianza $Resultado) }
+    $script:Preguntas += $ahora
     $sonido = New-Object System.IO.MemoryStream
     try {
         $Resultado.Audio.WriteToWaveStream($sonido)
-        $sonido.Position = 0
-        $motor.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
-        $motor.SetInputToWaveStream($sonido)
-        return [string]$motor.Recognize().Text
+        $instruccion = @"
+Este audio puede ser alguien activando un asistente de voz con la frase "oye, $($Palabras[0])" o solo "$($Palabras[0])" (palabra inventada, parecida a "karate" o "barata").
+Responde solo con JSON: {"oido": "lo que se oye", "activar": true o false}.
+"activar" es true si una persona dice esa frase o algo que suena casi igual, aunque la pronuncie mal o con acento. Es false si es otra conversación, un vídeo, música, ruido o silencio.
+"@
+        $r = ConvertFrom-Gemini (Invoke-Gemini $Modelos[0] (New-Peticion $instruccion $sonido.ToArray()) $script:Clave 6)
+        if ($r.activar -isnot [bool]) { throw 'respuesta rara' }
+        if (-not $r.activar) { Write-Host "  Falsa alarma: Gemini ha oído '$($r.oido)'." -ForegroundColor DarkGray }
+        return $r.activar
     }
-    finally { $motor.Dispose(); $sonido.Dispose() }
-}
-
-# Segunda comprobación. El primer reconocedor solo conoce unas pocas frases y encaja cualquier ruido
-# en la más parecida; el dictado libre puede oír cualquier cosa, y así se ve si de verdad se parecía.
-function Confirm-Palabra($Resultado) {
-    try { $dictado = Get-Dictado $Resultado }
-    catch { return $true }   # si este PC no puede dictar, vale la primera comprobación
-    $parecido = Get-Parecido $dictado $Resultado.Text
-    if ($parecido -ge $ParecidoMinimo) { return $true }
-    Write-Host "  Falsa alarma: sonaba más a '$dictado' ($([int](100 * $parecido))%, hace falta $([int](100 * $ParecidoMinimo))%)." -ForegroundColor DarkGray
-    return $false
+    catch {
+        Write-Host '  Gemini no ha podido confirmar la palabra; decide tu PC.' -ForegroundColor DarkGray
+        return (Test-Confianza $Resultado)
+    }
+    finally { $sonido.Dispose() }
 }
 
 # Mira lo que Windows ha oído desde la última vez. $true si era la palabra clave.
@@ -246,13 +239,10 @@ function Test-Palabra {
         $r = $e.SourceEventArgs.Result
         $parecido = [int](100 * $r.Confidence)
         if ($e.SourceIdentifier -eq 'vozff.oido' -and $r.Text -notin $Parecidas) {
-            $minimo = if ($r.Text -like 'oye *') { $Confianza } else { $ConfianzaCorta }
-            if ($r.Confidence -ge $minimo) {
-                if (-not (Confirm-Palabra $r)) { continue }
+            if ($r.Confidence -ge $ParecidoMinimo -and (Confirm-Palabra $r)) {
                 Write-Host "  Palabra clave oída: $($r.Text) (parecido $parecido%)." -ForegroundColor Green
                 return $true
             }
-            Write-Host "  Casi: he oído '$($r.Text)' (parecido $parecido%, hace falta $([int](100 * $minimo))%)." -ForegroundColor DarkGray
         }
     }
     return $false
@@ -295,6 +285,30 @@ function Confirm-Envio {
     return $true
 }
 
+function New-Peticion([string]$Instruccion, [byte[]]$Wav) {
+    $cuerpo = @{
+        contents = @(@{
+            parts = @(
+                @{ text = $Instruccion },
+                @{ inline_data = @{ mime_type = 'audio/wav'; data = [Convert]::ToBase64String($Wav) } }
+            )
+        })
+        generationConfig = @{ responseMimeType = 'application/json' }
+    } | ConvertTo-Json -Depth 8
+    return , [Text.Encoding]::UTF8.GetBytes($cuerpo)
+}
+
+function Invoke-Gemini([string]$Modelo, [byte[]]$Cuerpo, [string]$Clave, [int]$Segundos) {
+    Invoke-RestMethod -Method Post -TimeoutSec $Segundos -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $Cuerpo `
+        -Uri "https://generativelanguage.googleapis.com/v1beta/models/${Modelo}:generateContent"
+}
+
+function ConvertFrom-Gemini($Respuesta) {
+    $partes = @($Respuesta.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
+    $json = (@($partes | ForEach-Object { $_.text }) -join '') -replace '^\s*```(?:json)?|```\s*$', ''
+    return ($json | ConvertFrom-Json)
+}
+
 # Gemini escucha la orden y devuelve un plan: qué ha entendido, qué programa hace falta y qué hacer en él.
 function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual) {
     $abierto = if ($Actual) { "'$Actual'" } else { 'ninguno' }
@@ -310,16 +324,7 @@ Responde solo con un objeto JSON con estos campos:
 - "orden": lo que queda por hacer dentro del programa una vez abierto, como instrucción clara y completa; "" si no queda nada.
 No añadas acciones que el usuario no haya pedido.
 "@
-    $cuerpo = @{
-        contents = @(@{
-            parts = @(
-                @{ text = $instruccion },
-                @{ inline_data = @{ mime_type = 'audio/wav'; data = [Convert]::ToBase64String([IO.File]::ReadAllBytes($Archivo)) } }
-            )
-        })
-        generationConfig = @{ responseMimeType = 'application/json' }
-    } | ConvertTo-Json -Depth 8
-    $bytes = [Text.Encoding]::UTF8.GetBytes($cuerpo)
+    $bytes = New-Peticion $instruccion ([IO.File]::ReadAllBytes($Archivo))
 
     $ultimo = ''
     $pendientes = $Modelos
@@ -332,8 +337,7 @@ No añadas acciones que el usuario no haya pedido.
         foreach ($modelo in $pendientes) {
             Write-Host "  Preguntando a $modelo (máximo $EsperaSegundos segundos)..."
             try {
-                $r = Invoke-RestMethod -Method Post -TimeoutSec $EsperaSegundos -ContentType 'application/json; charset=utf-8' -Headers @{ 'x-goog-api-key' = $Clave } -Body $bytes `
-                    -Uri "https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent"
+                $r = Invoke-Gemini $modelo $bytes $Clave $EsperaSegundos
             }
             catch {
                 $estado = 0
@@ -352,10 +356,8 @@ No añadas acciones que el usuario no haya pedido.
                 if ($estado -in 429, 500, 503) { $ocupados += $modelo }
                 continue
             }
-            $partes = @($r.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
             $script:Modelos = @($modelo) + @($Modelos | Where-Object { $_ -ne $modelo })   # la próxima vez, primero el que contesta
-            $json = (@($partes | ForEach-Object { $_.text }) -join '') -replace '^\s*```(?:json)?|```\s*$', ''
-            try { return ($json | ConvertFrom-Json) }
+            try { return (ConvertFrom-Gemini $r) }
             catch { throw 'Gemini ha contestado algo que no entiendo. Prueba otra vez.' }
         }
         if (-not $ocupados) { break }
@@ -433,6 +435,7 @@ function Start-VozFreefall {
     $programa = $App.Trim() -replace '\.exe$', ''
     Write-Host '=== Voz para Freefall ===' -ForegroundColor Cyan
     $clave = Get-ClaveGemini
+    $script:Clave = $clave
     Show-Modo
     Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "modo de prueba".'
 
