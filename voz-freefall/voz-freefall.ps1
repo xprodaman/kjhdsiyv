@@ -26,6 +26,7 @@ param(
     [int]$MaxPreguntasMinuto = 10    # tope de preguntas a Gemini sobre la palabra, para no gastar de más
 )
 
+$PalabrasFijas = $PSBoundParameters.ContainsKey('Palabras')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las peticiones en Windows PowerShell
 # Desde estos programas se puede hacer cualquier cosa en el PC: por voz no se abren.
@@ -38,6 +39,7 @@ $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al gr
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
 $Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'hola', 'hola para', 'hola nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
+$ArchivoPalabra = Join-Path $PSScriptRoot 'palabra.txt'   # la palabra clave elegida por voz; bórralo para volver a "carata"
 
 function Find-Freefall([string]$Ruta) {
     if ($Ruta) {
@@ -273,7 +275,7 @@ function Confirm-Palabra($Resultado) {
     try {
         $Resultado.Audio.WriteToWaveStream($sonido)
         $instruccion = @"
-Este audio puede ser alguien activando un asistente de voz con la frase "hola, $($Palabras[0])", "oye, $($Palabras[0])" o solo "$($Palabras[0])" (palabra inventada, parecida a "karate" o "barata").
+Este audio puede ser alguien activando un asistente de voz con la frase "hola, $($Palabras[0])", "oye, $($Palabras[0])" o solo "$($Palabras[0])" (puede ser una palabra inventada).
 Responde solo con JSON: {"oido": "lo que se oye", "activar": true o false}.
 "activar" es true si una persona dice esa frase o algo que suena casi igual, aunque la pronuncie mal o con acento. Es false si es otra conversación, un vídeo, música, ruido o silencio.
 "@
@@ -403,6 +405,7 @@ Acciones posibles ("accion"):
 - "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria", "bateria" o "encendido".
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
+- "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
@@ -414,6 +417,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "web": en "abrir", dirección https completa. Prefiere ir directo a la página o a la búsqueda (por ejemplo https://www.youtube.com/results?search_query=...) antes que hacerlo a mano. Usa Chrome si el usuario no nombra otro navegador.
 - "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
 - "consulta": cuál, en "consulta".
+- "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
 - "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
@@ -600,6 +604,48 @@ function Send-Frase([string]$Exe, [string]$Frase, [string]$Programa) {
     if ($script:Codigo -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $($script:Codigo)). Mira el texto de arriba." -ForegroundColor Yellow }
 }
 
+# La palabra elegida se guarda junto al script; las actualizaciones no la tocan.
+function Set-Palabra([string]$Palabra) {
+    if ($Palabra -eq 'carata') { $script:Palabras = @('carata', 'karata', 'karate') } else { $script:Palabras = @($Palabra) }
+    $script:Parecidas = @($Parecidas | Where-Object { $_ -ne $Palabra })
+}
+
+# Deja la palabra lista para usar, o lanza un error que explica por qué no sirve.
+function Format-Palabra([string]$Texto) {
+    $t = ($Texto.ToLowerInvariant() -replace '[^\p{L} ]', ' ' -replace '\s+', ' ').Trim() -replace '^(hola|oye) ', ''
+    if ($t.Length -lt 4) { throw 'Esa palabra es muy corta y se activaría sola. Elige una más larga.' }
+    if ($t.Length -gt 30 -or @($t -split ' ').Count -gt 3) { throw 'Es demasiado larga. Elige una, dos o tres palabras.' }
+    if ($t -in 'hola', 'oye', 'para', 'claro', 'vale', 'nada', 'cada', 'bueno', 'gracias', 'entonces', 'porque', 'cuando') { throw "'$t' se dice mucho al hablar y se activaría sola. Elige otra más rara." }
+    return $t
+}
+
+# Pregunta la palabra nueva en voz alta y la escucha.
+function Read-Palabra {
+    Write-Aviso '¿Qué palabra quieres? Dila después del pitido.' 'Cyan'
+    $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
+    try {
+        Save-Voz $wav
+        $peticion = New-Peticion 'El usuario dice qué palabra o frase corta quiere usar para activar su asistente de voz. Puede ser inventada: escríbela tal como suena en español. Responde solo con JSON: {"palabra": "..."}, sin "hola" ni otras palabras de relleno. Si no se oye ninguna, {"palabra": ""}.' ([IO.File]::ReadAllBytes($wav))
+        foreach ($modelo in $ModelosPlan) {
+            try { return [string](ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave $EsperaSegundos)).palabra } catch { continue }
+        }
+        throw 'Gemini no ha contestado. Prueba más tarde.'
+    }
+    finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
+}
+
+function Edit-Palabra([string]$Propuesta) {
+    if (-not $Propuesta.Trim()) { $Propuesta = Read-Palabra }
+    if (-not $Propuesta.Trim()) { throw 'No he oído ninguna palabra. La dejo como estaba.' }
+    $nueva = Format-Palabra $Propuesta
+    Write-Aviso "La nueva palabra será: $nueva." 'Cyan'
+    if (-not (Confirm-Envio)) { Invoke-Voz 'La dejo como estaba.'; return }
+    Set-Palabra $nueva
+    Set-Content -LiteralPath $ArchivoPalabra -Value $nueva -Encoding UTF8
+    Add-Historial "Hecho: la palabra clave ahora es '$nueva'."
+    Write-Aviso "Cambiada. A partir de ahora di hola y la palabra nueva." 'Green'
+}
+
 # Hace un paso del plan, lo apunta en el historial y deja en $script:Resultado 'seguir', 'fallo' o 'parar'.
 function Invoke-Paso($Plan, [string]$Exe) {
     $script:Resultado = 'parar'
@@ -621,6 +667,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
         return
     }
     if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
+    if ($accion -eq 'palabra') { Edit-Palabra ([string]$Plan.palabra); return }
     if ($accion -notin 'abrir', 'cerrar', 'orden') { Write-Aviso 'No he oído ninguna orden.'; return }
 
     $que = switch ($accion) {
@@ -689,8 +736,12 @@ function Start-VozFreefall {
     $clave = Get-ClaveGemini
     $script:Clave = $clave
     Show-Modo
-    Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "modo de prueba".'
+    Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "quiero cambiar la palabra secreta".'
 
+    if ((Test-Path -LiteralPath $ArchivoPalabra) -and -not $PalabrasFijas) {
+        $guardada = "$(Get-Content -LiteralPath $ArchivoPalabra -Encoding UTF8 | Select-Object -First 1)"
+        try { Set-Palabra (Format-Palabra $guardada) } catch { Write-Host 'La palabra guardada no vale; uso "carata".' -ForegroundColor Yellow }
+    }
     $script:Pitido = New-Tono 660, 990   # se prepara ya, para que no tarde al ir a usarlo
     Invoke-Voz 'Listo, te escucho.'   # sin decir la palabra clave: el micrófono la oiría
     $conPalabra = $true
