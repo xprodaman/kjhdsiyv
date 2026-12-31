@@ -562,6 +562,7 @@ Acciones posibles ("accion"):
 - "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria" (cuánta se usa y qué gasta más), "bateria", "encendido" (cuánto lleva), "windows" (versión de Windows), "equipo" (nombre, procesador, memoria y gráfica) o "red" (conexión y dirección IP). Es lo más rápido y fiable: úsala siempre que sirva, en vez de abrir un programa.
 - Para cualquier página de Configuración de Windows usa "abrir" con "proceso" "SystemSettings", "nombres" ["Configuración"] y en "web" su dirección, por ejemplo "ms-settings:display", "ms-settings:sound", "ms-settings:bluetooth", "ms-settings:about" o "ms-settings:" para el inicio.
 - "sistema": hace algo de Windows que el agente no puede: "bloquear" (la pantalla), "escritorio" (minimiza todo), "subir" o "bajar" (volumen), "silencio" (lo quita o lo pone), "pausa" (pausa o reproduce la música o el vídeo), "siguiente" o "anterior" (canción).
+- "raton": mueve la flecha del ratón, hace clic donde esté o gira la rueda, a ciegas y en cualquier parte de la pantalla. Úsala solo si el usuario habla de la flecha, el ratón o un clic sin decir en qué. Para pulsar algo concreto de un programa usa "orden".
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
@@ -579,6 +580,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
 - "consulta": cuál, en "consulta".
 - "sistema": cuál, en "sistema".
+- "raton": en "raton", lista de gestos en orden, solo los pedidos. Gestos: "arriba", "abajo", "izquierda", "derecha", "centro", "esquina-arriba-izquierda", "esquina-arriba-derecha", "esquina-abajo-izquierda", "esquina-abajo-derecha", "clic", "doble-clic", "clic-derecho", "rueda-abajo", "rueda-arriba". A los de mover y a la rueda se les puede añadir " poco" o " mucho". Ejemplo: ["derecha mucho", "clic"].
 - "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
 - "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
@@ -869,6 +871,78 @@ $AccionesSistema = @{
     anterior  = @{ Que = 'Canción anterior'; Hacer = { Send-TeclaSistema 0xB1 } }
 }
 
+function Initialize-Raton {
+    if (-not ('VozFreefall.Raton' -as [type])) {
+        Add-Type -Namespace VozFreefall -Name Raton -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct Punto { public int X; public int Y; }
+[DllImport("user32.dll")] static extern bool GetCursorPos(out Punto p);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern int GetSystemMetrics(int cual);
+[DllImport("user32.dll")] public static extern void mouse_event(uint opciones, int x, int y, int datos, UIntPtr extra);
+[DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Punto p);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr ventana, out uint proceso);
+public static int[] Donde() { Punto p; GetCursorPos(out p); return new int[] { p.X, p.Y }; }
+public static int Proceso() { Punto p; uint id; GetCursorPos(out p); GetWindowThreadProcessId(WindowFromPoint(p), out id); return (int)id; }
+'@
+    }
+}
+
+# Mueve la flecha poco a poco, para que se vea, sin salirse de las pantallas.
+function Move-Raton([int]$X, [int]$Y) {
+    $izq = [VozFreefall.Raton]::GetSystemMetrics(76); $arr = [VozFreefall.Raton]::GetSystemMetrics(77)
+    $X = [Math]::Max($izq, [Math]::Min($izq + [VozFreefall.Raton]::GetSystemMetrics(78) - 1, $X))
+    $Y = [Math]::Max($arr, [Math]::Min($arr + [VozFreefall.Raton]::GetSystemMetrics(79) - 1, $Y))
+    $d = [VozFreefall.Raton]::Donde()
+    foreach ($i in 1..20) {
+        [void][VozFreefall.Raton]::SetCursorPos([int]($d[0] + ($X - $d[0]) * $i / 20), [int]($d[1] + ($Y - $d[1]) * $i / 20))
+        Start-Sleep -Milliseconds 15
+    }
+}
+
+# No se hace clic en consolas ni en las demás ventanas prohibidas: pararía el script o daría acceso a todo el PC.
+function Send-Clic([uint32]$Bajar, [uint32]$Soltar, [int]$Veces = 1) {
+    $debajo = (Get-Process -Id ([VozFreefall.Raton]::Proceso()) -ErrorAction SilentlyContinue).ProcessName
+    if ($debajo -in $Prohibidos -or $debajo -in 'conhost', 'openconsole') { throw "No hago clic en la ventana de '$debajo'. Mueve la flecha a otro sitio." }
+    foreach ($i in 1..$Veces) {
+        [VozFreefall.Raton]::mouse_event($Bajar, 0, 0, 0, [UIntPtr]::Zero)
+        [VozFreefall.Raton]::mouse_event($Soltar, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 60
+    }
+}
+
+$GestosRaton = 'arriba', 'abajo', 'izquierda', 'derecha', 'centro', 'esquina-arriba-izquierda', 'esquina-arriba-derecha', 'esquina-abajo-izquierda', 'esquina-abajo-derecha', 'clic', 'doble-clic', 'clic-derecho', 'rueda-abajo', 'rueda-arriba'
+
+# Devuelve los gestos que se entienden, como máximo diez. Cada uno puede llevar "poco" o "mucho".
+function Get-Gestos($Lista) {
+    @(@($Lista) | ForEach-Object {
+        $p = "$_".Trim().ToLowerInvariant() -split '\s+'
+        if ($p[0] -in $GestosRaton) { [pscustomobject]@{ Gesto = $p[0]; Cuanto = "$($p[1])"; Texto = ($p -join ' ') -replace '-', ' ' } }
+    } | Select-Object -First 10)
+}
+
+function Invoke-Gesto($G) {
+    $ancho = [VozFreefall.Raton]::GetSystemMetrics(0); $alto = [VozFreefall.Raton]::GetSystemMetrics(1)
+    $parte = switch ($G.Cuanto) { 'poco' { 0.05 } 'mucho' { 0.4 } default { 0.15 } }
+    $rueda = 120 * $(switch ($G.Cuanto) { 'poco' { 2 } 'mucho' { 15 } default { 5 } })
+    $d = [VozFreefall.Raton]::Donde()
+    switch ($G.Gesto) {
+        'arriba' { Move-Raton $d[0] ($d[1] - $alto * $parte) }
+        'abajo' { Move-Raton $d[0] ($d[1] + $alto * $parte) }
+        'izquierda' { Move-Raton ($d[0] - $ancho * $parte) $d[1] }
+        'derecha' { Move-Raton ($d[0] + $ancho * $parte) $d[1] }
+        'centro' { Move-Raton ($ancho / 2) ($alto / 2) }
+        'esquina-arriba-izquierda' { Move-Raton 5 5 }
+        'esquina-arriba-derecha' { Move-Raton ($ancho - 5) 5 }
+        'esquina-abajo-izquierda' { Move-Raton 5 ($alto - 5) }
+        'esquina-abajo-derecha' { Move-Raton ($ancho - 5) ($alto - 5) }
+        'clic' { Send-Clic 0x02 0x04 }
+        'doble-clic' { Send-Clic 0x02 0x04 2 }
+        'clic-derecho' { Send-Clic 0x08 0x10 }
+        'rueda-abajo' { [VozFreefall.Raton]::mouse_event(0x800, 0, 0, -$rueda, [UIntPtr]::Zero) }
+        'rueda-arriba' { [VozFreefall.Raton]::mouse_event(0x800, 0, 0, $rueda, [UIntPtr]::Zero) }
+    }
+}
+
 # Con la pantalla bloqueada no se escucha: si no, cualquiera podría manejar el PC sin la contraseña.
 function Test-Bloqueado {
     try {
@@ -906,12 +980,18 @@ function Invoke-Paso($Plan, [string]$Exe) {
         $sistema = $AccionesSistema[[string]$Plan.sistema]
         if (-not $sistema) { Write-Aviso 'Eso de Windows todavía no sé hacerlo.' 'Yellow'; return }
     }
-    if ($accion -notin 'abrir', 'cerrar', 'orden', 'sistema') { Write-Aviso 'No he oído ninguna orden.'; return }
+    $gestos = @()
+    if ($accion -eq 'raton') {
+        $gestos = @(Get-Gestos $Plan.raton)
+        if (-not $gestos) { Write-Aviso 'No he entendido qué hacer con el ratón.' 'Yellow'; return }
+    }
+    if ($accion -notin 'abrir', 'cerrar', 'orden', 'sistema', 'raton') { Write-Aviso 'No he oído ninguna orden.'; return }
 
     $que = switch ($accion) {
         'abrir' { if ($orden) { "Abro ${nombre}: $orden" } else { "Abro $nombre" } }
         'cerrar' { "Cierro $nombre" }
         'sistema' { $sistema.Que }
+        'raton' { "Ratón: $(@($gestos | ForEach-Object { $_.Texto }) -join ', ')" }
         'orden' { "En $($script:Programa): $orden" }
     }
     Write-Host "  $que $($Plan.web)" -ForegroundColor Cyan
@@ -919,13 +999,16 @@ function Invoke-Paso($Plan, [string]$Exe) {
         if ($accion -eq 'orden' -and -not $orden) { throw 'Falta la instrucción para el agente.' }
         if ($accion -eq 'orden' -and -not $script:Programa -and -not $script:Prueba) { throw 'No se está manejando ningún programa; hay que abrirlo primero.' }
         Invoke-Voz $que
-        if (-not (Confirm-Envio)) { Add-Historial "El usuario ha cancelado: $que"; return }
+        # Mover la flecha o la rueda no cambia nada, así que solo se espera antes de un clic.
+        $sinRiesgo = $gestos -and -not @($gestos | Where-Object { $_.Gesto -like '*clic*' })
+        if (-not $sinRiesgo -and -not (Confirm-Envio)) { Add-Historial "El usuario ha cancelado: $que"; return }
         if ($script:Prueba) {
             if ($orden) { Send-Frase $Exe $orden '' }
             Write-Aviso 'Prueba terminada. No he tocado nada.'
             return
         }
-        if ($sistema) { Initialize-Sistema; & $sistema.Hacer }
+        if ($gestos) { Initialize-Raton; foreach ($g in $gestos) { Invoke-Gesto $g } }
+        elseif ($sistema) { Initialize-Sistema; & $sistema.Hacer }
         elseif ($accion -eq 'cerrar') {
             if ((Close-Programa $Plan) -eq $script:Programa) { $script:Programa = '' }
         }
@@ -942,6 +1025,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
     }
     catch {
         Add-Historial "Fallo: $que. Motivo: $($_.Exception.Message)"
+        if ($gestos) { Write-Aviso $_.Exception.Message 'Yellow'; return }   # con el ratón a ciegas no se prueba otra cosa
         Write-Host "  $($_.Exception.Message)" -ForegroundColor Yellow
         $script:Resultado = 'fallo'
     }
@@ -999,7 +1083,7 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
             $frase = Format-Frase ([string]$plan.frase)
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
             Add-Historial "Usuario: $frase"
-            if (($explicado -or $plan.largo -eq $true) -and $plan.accion -in 'abrir', 'cerrar', 'orden', 'consulta', 'sistema') {
+            if (($explicado -or $plan.largo -eq $true) -and $plan.accion -in 'abrir', 'cerrar', 'orden', 'consulta', 'sistema', 'raton') {
                 $script:Tarea = $frase
                 Write-Aviso "Es un trabajo largo. Haré hasta $MaxPasosLargo pasos." 'Cyan'
                 Write-Host '  Para pararlo: Esc mientras cuento los 3 segundos, o Esc dos veces mientras trabaja Freefall.'
