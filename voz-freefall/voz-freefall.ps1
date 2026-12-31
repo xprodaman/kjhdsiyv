@@ -19,6 +19,8 @@ param(
     # Más listos, pero con muy pocas peticiones gratis: solo si los anteriores no contestan o un paso ha fallado.
     [string[]]$ModelosListos = @('gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.6-flash'),
     [int]$MaxPasos = 5,
+    [int]$MaxPasosLargo = 25,        # en los trabajos largos
+    [int]$EsperaLarga = 60,          # segundos que espera un trabajo largo si Gemini no contesta
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
     [int]$EsperaSegundos = 12,
@@ -39,6 +41,8 @@ $Navegadores = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 $script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
 $script:Descanso = @{}   # hasta cuándo no se usa cada modelo que ha llegado a su límite
 $script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
+$script:Tarea = ''        # el trabajo largo que se está haciendo, si hay uno
+$script:Paso = 1
 $script:Programa = ''     # programa que se maneja ahora
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
 
@@ -263,14 +267,15 @@ function Start-Grabacion {
     return $false
 }
 
-function Save-Voz([string]$Archivo) {
+function Save-Voz([string]$Archivo, [int]$Segundos = 6) {
+    if ($Segundos -gt $MaxSegundos) { $MaxSegundos = $Segundos }   # solo mientras dura esta grabación
     [void](Invoke-Mci 'open new type waveaudio alias vozff')
     try {
         [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
         $mide = Start-Grabacion
         Invoke-Pitido
         if ($mide) { Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red }
-        else { Write-Host 'ESCUCHANDO 6 segundos... di la orden (o pulsa Intro al terminar).' -ForegroundColor Red }
+        else { Write-Host "ESCUCHANDO $Segundos segundos... di la orden (o pulsa Intro al terminar)." -ForegroundColor Red }
         Start-Sleep -Milliseconds 300   # que el eco del pitido no cuente como voz
         $estado = New-Escucha
         $reloj = [Diagnostics.Stopwatch]::StartNew()
@@ -281,7 +286,7 @@ function Save-Voz([string]$Archivo) {
                 if (Update-Escucha $estado $volumen) { break }
             }
             else {
-                if ($reloj.Elapsed.TotalSeconds -ge 6) { break }
+                if ($reloj.Elapsed.TotalSeconds -ge $Segundos) { break }
                 Start-Sleep -Milliseconds 50
             }
         }
@@ -409,12 +414,23 @@ function Wait-Activacion($Oido) {
 }
 
 # Deja unos segundos para cancelar antes de enviar.
+# Esc pulsado ahora mismo, aunque la ventana activa sea otra.
+function Test-Escape {
+    try {
+        if (-not ('VozFreefall.Teclas' -as [type])) {
+            Add-Type -Namespace VozFreefall -Name Teclas -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int tecla);'
+        }
+        return ([VozFreefall.Teclas]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0
+    }
+    catch { return $false }
+}
+
 function Confirm-Envio {
-    Write-Host 'Lo hago en 3 segundos. N = cancelar, Intro = ya.'
+    Write-Host 'Lo hago en 3 segundos. N o Esc = cancelar, Intro = ya.'
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     while ($reloj.Elapsed.TotalSeconds -lt 3) {
         $tecla = Read-Tecla
-        if ($tecla -in 'N', 'Escape') { Write-Host 'Cancelado.'; return $false }
+        if ($tecla -in 'N', 'Escape' -or (Test-Escape)) { Write-Host 'Cancelado.'; return $false }
         if ($tecla -eq 'Enter') { return $true }
         Start-Sleep -Milliseconds 50
     }
@@ -448,7 +464,7 @@ function ConvertFrom-Gemini($Respuesta) {
     return ($json | ConvertFrom-Json)
 }
 
-function Add-Historial([string]$Linea) { $script:Historial = @(@($script:Historial) + $Linea | Select-Object -Last 15) }
+function Add-Historial([string]$Linea) { $script:Historial = @(@($script:Historial) + $Linea | Select-Object -Last $(if ($script:Tarea) { 40 } else { 15 })) }
 
 # Nombres de los programas con ventana. No se envían los títulos, que pueden tener datos privados.
 function Get-Abiertos {
@@ -465,10 +481,21 @@ function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual, [switch]$Li
     if (-not $Actual) { $Actual = 'ninguno' }
     $pasado = '(vacío)'
     if ($script:Historial) { $pasado = $script:Historial -join "`n" }
+    $largo = ''
+    if ($script:Tarea) {
+        $largo = @"
+
+Trabajo largo en curso (paso $($script:Paso) de $MaxPasosLargo): $($script:Tarea)
+- Avanza una parte concreta en cada paso, sin repetir lo que ya consta como hecho en el historial.
+- No ves la pantalla. Antes de "fin", si no es seguro que haya quedado bien, usa "orden" para que el agente lo compruebe en la ventana y complete lo que falte.
+- Usa "fin" solo si está todo hecho o es imposible seguir, y en "mensaje" di qué se ha hecho y qué ha faltado.
+
+"@
+    }
     $instruccion = @"
 Eres un asistente que maneja un PC con Windows para un usuario que habla español. Piensa qué quiere conseguir, aunque lo diga de forma vaga, incompleta o incorrecta, y elige el paso más directo y seguro. Usa el historial para entender referencias como "ciérralo", "el otro" o "hazlo otra vez".
 $tarea
-
+$largo
 Situación:
 - Fecha y hora: $(Get-Date -Format 'yyyy-MM-dd HH:mm')
 - Programa que se maneja ahora: $Actual
@@ -486,6 +513,7 @@ Acciones posibles ("accion"):
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
 - "voz": cambia la voz con la que habla el asistente o su velocidad.
+- "largo": el usuario quiere encargar un trabajo largo pero todavía no ha dicho cuál. Se le pedirá que lo explique. Si ya lo ha explicado, empieza con la acción que toque y pon "largo" en true.
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
@@ -501,6 +529,7 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
 - "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
+- "largo": true si lo pedido necesita más de cinco pasos o el usuario dice que es un trabajo largo; si no, false.
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
 "@
     $bytes = New-Peticion $instruccion $wav
@@ -815,25 +844,87 @@ function Invoke-Paso($Plan, [string]$Exe) {
     }
 }
 
-# Cumple una orden hablada: da los pasos que hagan falta y, si uno falla, busca otra forma.
-function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
-    $plan = Get-Plan $Wav $Clave $script:Programa
-    if ($plan.accion -ne 'nada') {
-        $frase = Format-Frase ([string]$plan.frase)
-        Write-Host "He entendido: $frase" -ForegroundColor Cyan
-        Add-Historial "Usuario: $frase"
-    }
-    for ($paso = 1; ; $paso++) {
-        Invoke-Paso $plan $Exe
-        if ($script:Resultado -eq 'parar') { return }
-        if ($script:Resultado -eq 'seguir' -and $plan.sigue -ne $true) {
-            if ($plan.accion -ne 'consulta') { Invoke-Voz 'Hecho.' }
-            return
+# Mira las teclas pulsadas mientras se trabajaba y las gasta, para que un Intro viejo no confirme el paso siguiente.
+function Test-Parada {
+    $parar = $false
+    while ($tecla = Read-Tecla) { if ($tecla -in 'N', 'Escape') { $parar = $true } }
+    return ($parar -or (Test-Escape))
+}
+
+function Stop-Orden {
+    Add-Historial 'El usuario ha parado el trabajo.'
+    Write-Aviso 'Parado.' 'Yellow'
+}
+
+# Pide el paso siguiente. En un trabajo largo, si Gemini no contesta, espera un minuto antes de rendirse.
+function Get-Siguiente([string]$Clave, [bool]$Fallo) {
+    for ($vez = 1; ; $vez++) {
+        try { return (Get-Plan '' $Clave $script:Programa -Listo:$Fallo) }
+        catch {
+            if (-not $script:Tarea -or $vez -ge 3) { throw }
+            Write-Host "  $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Aviso 'Gemini no contesta. Espero un minuto y sigo.' 'Yellow'
+            $reloj = [Diagnostics.Stopwatch]::StartNew()
+            while ($reloj.Elapsed.TotalSeconds -lt $EsperaLarga) {
+                if (Test-Parada) { return $null }
+                Start-Sleep -Milliseconds 50
+            }
         }
-        if ($paso -ge $MaxPasos) { Write-Aviso 'Lo he intentado varias veces y no he podido terminar.' 'Yellow'; return }
-        if ($script:Resultado -eq 'fallo') { Write-Aviso 'No ha salido. Busco otra forma.' 'Yellow' }
-        $plan = Get-Plan '' $Clave $script:Programa -Listo:($script:Resultado -eq 'fallo')
     }
+}
+
+# Cumple una orden: hace el primer paso y, si hace falta o algo falla, pide a Gemini el siguiente.
+function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
+    $script:Tarea = ''
+    $script:Paso = 1
+    $explicado = $false
+    try {
+        $plan = Get-Plan $Wav $Clave $script:Programa
+        if ($plan.accion -eq 'largo') {
+            Write-Aviso 'Cuéntame el trabajo después del pitido. Tienes 30 segundos.' 'Cyan'
+            Save-Voz $Wav 30
+            Write-Host 'Entendiendo...'
+            $EsperaSegundos = 25   # el audio es más largo; solo cuenta dentro de esta función
+            $plan = Get-Plan $Wav $Clave $script:Programa
+            $explicado = $true
+        }
+        if ($plan.accion -ne 'nada') {
+            $frase = Format-Frase ([string]$plan.frase)
+            Write-Host "He entendido: $frase" -ForegroundColor Cyan
+            Add-Historial "Usuario: $frase"
+            if (($explicado -or $plan.largo -eq $true) -and $plan.accion -in 'abrir', 'cerrar', 'orden', 'consulta') {
+                $script:Tarea = $frase
+                Write-Aviso "Es un trabajo largo. Haré hasta $MaxPasosLargo pasos." 'Cyan'
+                Write-Host '  Para pararlo: Esc mientras cuento los 3 segundos, o Esc dos veces mientras trabaja Freefall.'
+            }
+        }
+        $tope = if ($script:Tarea) { $MaxPasosLargo } else { $MaxPasos }
+        $fallos = 0
+        while ($true) {
+            if ($script:Tarea) { Write-Host "--- Paso $($script:Paso) de $tope ---" -ForegroundColor Cyan }
+            Invoke-Paso $plan $Exe
+            if ($script:Resultado -eq 'parar') { return }
+            if (Test-Parada) { Stop-Orden; return }
+            $fallo = $script:Resultado -eq 'fallo'
+            # Un trabajo largo solo acaba cuando Gemini, tras repasar lo hecho, dice "fin".
+            if (-not $fallo -and $plan.sigue -ne $true -and -not $script:Tarea) {
+                if ($plan.accion -ne 'consulta') { Invoke-Voz 'Hecho.' }
+                return
+            }
+            if ($fallo) { $fallos++ } else { $fallos = 0 }
+            if ($script:Paso -ge $tope) {
+                if ($script:Tarea) { Write-Aviso "He llegado a $tope pasos y paro aquí. Puede que falte algo; si quieres, dime que siga." 'Yellow' }
+                else { Write-Aviso 'Lo he intentado varias veces y no he podido terminar.' 'Yellow' }
+                return
+            }
+            if ($script:Tarea -and $fallos -ge 4) { Write-Aviso 'Han fallado cuatro pasos seguidos, así que paro aquí.' 'Yellow'; return }
+            if ($fallo) { Write-Aviso 'No ha salido. Busco otra forma.' 'Yellow' }
+            $script:Paso++
+            $plan = Get-Siguiente $Clave $fallo
+            if (-not $plan -or (Test-Parada)) { Stop-Orden; return }
+        }
+    }
+    finally { $script:Tarea = '' }
 }
 
 function Start-VozFreefall {
@@ -844,7 +935,7 @@ function Start-VozFreefall {
     $clave = Get-ClaveGemini
     $script:Clave = $clave
     Show-Modo
-    Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "quiero cambiar la palabra secreta".'
+    Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "quiero cambiar la palabra secreta", "quiero un trabajo largo".'
 
     if ((Test-Path -LiteralPath $ArchivoPalabra) -and -not $PalabrasFijas) {
         $guardada = "$(Get-Content -LiteralPath $ArchivoPalabra -Encoding UTF8 | Select-Object -First 1)"
