@@ -1,6 +1,8 @@
 ﻿<#
   Voz para Freefall (Windows).
-  Graba tu voz, la pasa a texto con Gemini y envía la frase a freefall-windows.
+  Di la palabra clave ("carata"), espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
+  La palabra la reconoce Windows en tu PC. Solo lo que dices tras el pitido va a Gemini,
+  que lo pasa a texto; después la frase se envía a freefall-windows.
   Sin -App: modo de prueba (Freefall enseña lo que haría, no toca nada).
   Con -App notepad: Freefall actúa de verdad, pero solo en ese programa.
 #>
@@ -9,7 +11,9 @@ param(
     [string[]]$Modelos = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-transcribe', 'gemini-3-flash-preview', 'gemini-flash-latest'),
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
-    [int]$EsperaSegundos = 20
+    [int]$EsperaSegundos = 20,
+    [string[]]$Palabras = @('carata', 'karata', 'karate'),
+    [double]$Confianza = 0.6
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,37 +68,115 @@ public static extern int mciSendString(string command, System.Text.StringBuilder
 public static extern bool mciGetErrorString(int code, System.Text.StringBuilder buffer, int size);
 '@
     }
-    $codigo = [VozFreefall.Mci]::mciSendString($Orden, $null, 0, [IntPtr]::Zero)
+    $texto = New-Object System.Text.StringBuilder 256
+    $codigo = [VozFreefall.Mci]::mciSendString($Orden, $texto, 256, [IntPtr]::Zero)
     if ($codigo -ne 0) {
-        $texto = New-Object System.Text.StringBuilder 256
         [void][VozFreefall.Mci]::mciGetErrorString($codigo, $texto, 256)
         throw "Fallo del micrófono: $texto"
     }
+    return $texto.ToString()
 }
 
-# Espera a Intro o al límite de tiempo, para no enviar grabaciones enormes.
-function Wait-FinDeVoz {
+# Devuelve la tecla pulsada, o nada si no hay ninguna.
+function Read-Tecla {
+    if ([Console]::KeyAvailable) { return [string][Console]::ReadKey($true).Key }
+}
+
+# Volumen máximo del micrófono durante una décima de segundo (0 a 32768).
+function Get-Volumen {
+    $max = 0
     $reloj = [Diagnostics.Stopwatch]::StartNew()
-    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
-    while ($reloj.Elapsed.TotalSeconds -lt $MaxSegundos) {
-        if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter') { return }
-        Start-Sleep -Milliseconds 50
+    while ($reloj.ElapsedMilliseconds -lt 100) {
+        $v = [Math]::Abs([int](Invoke-Mci 'status vozff level'))
+        if ($v -gt 32768) { $v = 65536 - $v }
+        if ($v -gt $max) { $max = $v }
+        Start-Sleep -Milliseconds 5
     }
+    return $max
+}
+
+function New-Escucha { return @{ Suelo = 32768; Hablado = $false; Silencio = 0; Total = 0 } }
+
+# Recibe el volumen de cada décima de segundo. Devuelve $true cuando toca dejar de grabar.
+function Update-Escucha($Estado, [int]$Volumen) {
+    $Estado.Total++
+    if ($Volumen -lt $Estado.Suelo) { $Estado.Suelo = $Volumen }   # ruido de fondo
+    if ($Volumen -gt [Math]::Max(500, 3 * $Estado.Suelo)) { $Estado.Hablado = $true; $Estado.Silencio = 0 }
+    else { $Estado.Silencio++ }
+    if ($Estado.Total -ge 10 * $MaxSegundos) { return $true }
+    if ($Estado.Hablado) { return $Estado.Silencio -ge 15 }   # 1,5 s callado
+    return $Estado.Total -ge 60                               # 6 s sin oír nada
 }
 
 function Save-Voz([string]$Archivo) {
-    Invoke-Mci 'open new type waveaudio alias vozff'
+    [void](Invoke-Mci 'open new type waveaudio alias vozff')
     try {
-        Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2'
-        Invoke-Mci 'record vozff'
-        Write-Host "ESCUCHANDO... habla y pulsa Intro al terminar (se para solo a los $MaxSegundos segundos)." -ForegroundColor Red
-        Wait-FinDeVoz
-        Invoke-Mci 'stop vozff'
-        Invoke-Mci "save vozff `"$Archivo`""
+        [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
+        [void](Invoke-Mci 'record vozff')
+        Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red
+        $estado = New-Escucha
+        while (-not (Update-Escucha $estado (Get-Volumen))) {
+            if ((Read-Tecla) -eq 'Enter') { break }
+        }
+        [void](Invoke-Mci 'stop vozff')
+        [void](Invoke-Mci "save vozff `"$Archivo`"")
     }
     finally {
-        Invoke-Mci 'close vozff'
+        [void](Invoke-Mci 'close vozff')
     }
+}
+
+# Reconocedor de voz de Windows, en este PC y solo para la palabra clave. Nada si no está instalado.
+function New-Oido {
+    try {
+        Add-Type -AssemblyName System.Speech
+        $info = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+            Sort-Object { if ($_.Culture.Name -like 'es*') { 0 } elseif ($_.Culture.Name -like 'en*') { 1 } else { 2 } } |
+            Select-Object -First 1
+        if (-not $info) { throw 'Windows no tiene instalado el reconocimiento de voz.' }
+        $oido = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
+        $opciones = New-Object System.Speech.Recognition.Choices (, $Palabras)
+        $frase = New-Object System.Speech.Recognition.GrammarBuilder
+        $frase.Culture = $info.Culture
+        $frase.Append($opciones)
+        $oido.LoadGrammar((New-Object System.Speech.Recognition.Grammar $frase))
+        $oido.BabbleTimeout = [TimeSpan]::FromSeconds(3)
+        $oido.SetInputToDefaultAudioDevice()
+        return $oido
+    }
+    catch {
+        Write-Host "La palabra clave no está disponible: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host 'Puedes seguir pulsando Intro para hablar.' -ForegroundColor Yellow
+    }
+}
+
+function Test-Palabra($Oido) {
+    $r = $Oido.Recognize([TimeSpan]::FromSeconds(1))
+    return [bool]($r -and $r.Confidence -ge $Confianza)
+}
+
+# Espera a la palabra clave o a una tecla. Devuelve 'hablar' o 'salir'.
+function Wait-Activacion($Oido) {
+    while ($true) {
+        $tecla = Read-Tecla
+        if ($tecla -eq 'Enter') { return 'hablar' }
+        if ($tecla -eq 'S') { return 'salir' }
+        if ($Oido) { if (Test-Palabra $Oido) { return 'hablar' } }
+        else { Start-Sleep -Milliseconds 100 }
+    }
+}
+
+# Deja unos segundos para cancelar antes de enviar.
+function Confirm-Envio {
+    Write-Host 'Se envía en 3 segundos. N = cancelar, Intro = enviar ya.'
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
+    while ($reloj.Elapsed.TotalSeconds -lt 3) {
+        $tecla = Read-Tecla
+        if ($tecla -in 'N', 'Escape') { Write-Host 'Cancelado.'; return $false }
+        if ($tecla -eq 'Enter') { return $true }
+        Start-Sleep -Milliseconds 50
+    }
+    return $true
 }
 
 function ConvertTo-Frase([string]$Archivo, [string]$Clave) {
@@ -187,9 +269,13 @@ function Start-VozFreefall {
     Show-Modo $programa
     Write-Host 'Para cambiar de programa di, por ejemplo: "cambia a Paint" o "cambia a modo de prueba".'
 
+    $oido = New-Oido
     while ($true) {
         Write-Host ''
-        if ((Read-Host 'Pulsa Intro para hablar (o S para salir)').Trim() -eq 's') { return }
+        if ($oido) { Write-Host "Di '$($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
+        else { Write-Host 'Pulsa Intro para hablar (S = salir).' }
+        if ((Wait-Activacion $oido) -eq 'salir') { return }
+        [Console]::Beep(880, 150)
         $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
         try {
             Save-Voz $wav
@@ -212,7 +298,7 @@ function Start-VozFreefall {
                     continue
                 }
             }
-            if ((Read-Host 'Intro = enviar a Freefall, N = descartar').Trim() -eq 'n') { continue }
+            if (-not (Confirm-Envio)) { continue }
             $lista = Get-ArgumentosFreefall $frase $programa
             & $exe @lista
             if ($LASTEXITCODE -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $LASTEXITCODE). Mira el texto de arriba." -ForegroundColor Yellow }
