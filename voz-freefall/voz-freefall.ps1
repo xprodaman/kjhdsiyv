@@ -16,6 +16,15 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las peticiones en Windows PowerShell
 $SinVoz = 'SIN_VOZ'
 
+# Cómo se dice cada programa (sin acentos) y cómo se llama su .exe. '' = modo de prueba.
+$Programas = @{
+    'bloc de notas' = 'notepad'; 'block de notas' = 'notepad'; 'bloque de notas' = 'notepad'; 'notepad' = 'notepad'
+    'paint' = 'mspaint'; 'mspaint' = 'mspaint'; 'calculadora' = 'CalculatorApp'
+    'chrome' = 'chrome'; 'google chrome' = 'chrome'; 'edge' = 'msedge'; 'microsoft edge' = 'msedge'; 'firefox' = 'firefox'
+    'word' = 'winword'; 'excel' = 'excel'; 'powerpoint' = 'powerpnt'; 'spotify' = 'spotify'
+    'modo de prueba' = ''; 'modo prueba' = ''; 'prueba' = ''
+}
+
 function Find-Freefall([string]$Ruta) {
     if ($Ruta) {
         if (Test-Path -LiteralPath $Ruta) { return $Ruta }
@@ -146,6 +155,19 @@ function Format-Frase([string]$Texto) {
     return $t.TrimStart('-', ' ').TrimEnd('\', ' ')
 }
 
+# Si la frase es "cambia a Paint", devuelve lo que va detrás ("paint"); si no, nada.
+function Get-DestinoCambio([string]$Frase) {
+    $sinAcentos = $Frase.Normalize([Text.NormalizationForm]::FormD) -replace '\p{Mn}', ''
+    if ($sinAcentos -match '^\W*(?:cambia|cambiar|c[aá]mbiate|pasa|pasar)\s+(?:al|a)\s+(?:(?:la|el)\s+)?(?:programa\s+)?(.+?)\W*$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+}
+
+function Show-Modo([string]$Programa) {
+    if ($Programa) { Write-Host "MODO REAL: Freefall actuará en '$Programa'. Esc dos veces lo para." -ForegroundColor Yellow }
+    else { Write-Host 'MODO DE PRUEBA: Freefall solo enseñará lo que haría.' -ForegroundColor Green }
+}
+
 function Get-ArgumentosFreefall([string]$Frase, [string]$Programa) {
     if ($Programa) { return @('--text', $Frase, '--mode', 'background', '--private', $Programa) }
     return @('--text', $Frase, '--mode', 'dry-run')
@@ -158,12 +180,12 @@ function Start-VozFreefall {
     Write-Host '=== Voz para Freefall ===' -ForegroundColor Cyan
     if (-not $programa) {
         Write-Host 'Intro = modo de prueba (no toca nada).'
-        Write-Host 'O escribe un programa YA ABIERTO para que actúe en él. Ejemplo: notepad'
+        Write-Host 'O escribe un programa para que actúe en él. Ejemplo: notepad (si no se abre solo, ábrelo tú)'
         $programa = (Read-Host 'Programa').Trim() -replace '\.exe$', ''
     }
     $clave = Get-ClaveGemini
-    if ($programa) { Write-Host "MODO REAL: Freefall actuará en '$programa'. Esc dos veces lo para." -ForegroundColor Yellow }
-    else { Write-Host 'MODO DE PRUEBA: Freefall solo enseñará lo que haría.' -ForegroundColor Green }
+    Show-Modo $programa
+    Write-Host 'Para cambiar de programa di, por ejemplo: "cambia a Paint" o "cambia a modo de prueba".'
 
     while ($true) {
         Write-Host ''
@@ -175,6 +197,21 @@ function Start-VozFreefall {
             $frase = Format-Frase (ConvertTo-Frase $wav $clave)
             if (-not $frase -or $frase -like "*$SinVoz*") { Write-Host 'No he oído nada. Prueba otra vez.'; continue }
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
+            $destino = Get-DestinoCambio $frase
+            if ($destino) {
+                if ($Programas.ContainsKey($destino)) {
+                    $programa = $Programas[$destino]
+                    Show-Modo $programa
+                    continue
+                }
+                Write-Host "No conozco el programa '$destino'."
+                $nuevo = (Read-Host 'Escribe su nombre (ejemplo: vlc), o Intro si era una orden para Freefall').Trim() -replace '\.exe$', ''
+                if ($nuevo) {
+                    $programa = $nuevo
+                    Show-Modo $programa
+                    continue
+                }
+            }
             if ((Read-Host 'Intro = enviar a Freefall, N = descartar').Trim() -eq 'n') { continue }
             $lista = Get-ArgumentosFreefall $frase $programa
             & $exe @lista
