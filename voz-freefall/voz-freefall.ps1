@@ -313,6 +313,28 @@ function Get-DestinoCambio([string]$Frase) {
     }
 }
 
+# Si la frase es "abre Chrome y entra en YouTube", devuelve el programa y el resto de la orden.
+# Solo con los programas de la lista $Programas; si no, nada.
+function Get-Apertura([string]$Frase) {
+    $nombres = ($Programas.Keys | Where-Object { $Programas[$_] } | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    if ($Frase -match "^\W*(?:abre|abrir|[aá]breme)\s+(?:(?:el|la|mi)\s+)?(?:programa\s+)?($nombres)(?:\s*,?\s+(?:y\s+)?(?:luego\s+|despu[eé]s\s+)?(.+?))?\W*$") {
+        return @{ Programa = $Programas[$Matches[1]]; Resto = [string]$Matches[2] }
+    }
+}
+
+# Abre el programa si no lo está ya y espera a que tenga ventana. Devuelve $false si no se puede.
+function Open-Programa([string]$Programa) {
+    $conVentana = { Get-Process -Name $Programa -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } }
+    if (& $conVentana) { return $true }
+    $orden = switch ($Programa) { 'CalculatorApp' { 'calc' } 'spotify' { 'spotify:' } default { $Programa } }
+    Write-Host "Abriendo $Programa..."
+    try { Start-Process $orden }
+    catch { Write-Host "No he podido abrir ${Programa}: $($_.Exception.Message)" -ForegroundColor Yellow; return $false }
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
+    while ($reloj.Elapsed.TotalSeconds -lt 10 -and -not (& $conVentana)) { Start-Sleep -Milliseconds 300 }
+    return $true
+}
+
 function Show-Modo([string]$Programa) {
     if ($Programa) { Write-Host "MODO REAL: Freefall actuará en '$Programa'. Esc dos veces lo para." -ForegroundColor Yellow }
     else { Write-Host 'MODO DE PRUEBA: Freefall solo enseñará lo que haría.' -ForegroundColor Green }
@@ -335,7 +357,7 @@ function Start-VozFreefall {
     }
     $clave = Get-ClaveGemini
     Show-Modo $programa
-    Write-Host 'Para cambiar de programa di, por ejemplo: "cambia a Paint" o "cambia a modo de prueba".'
+    Write-Host 'Para cambiar de programa di, por ejemplo: "cambia a Paint" o "abre Chrome y entra en YouTube".'
 
     $conPalabra = $true
     while ($true) {
@@ -355,7 +377,8 @@ function Start-VozFreefall {
             $destino = Get-DestinoCambio $frase
             if ($destino) {
                 if ($Programas.ContainsKey($destino)) {
-                    $programa = $Programas[$destino]
+                    $nuevo = $Programas[$destino]
+                    if (-not $nuevo -or (Open-Programa $nuevo)) { $programa = $nuevo }
                     Show-Modo $programa
                     continue
                 }
@@ -366,6 +389,16 @@ function Start-VozFreefall {
                     Show-Modo $programa
                     continue
                 }
+            }
+            # En modo de prueba no se abre nada: la frase va a Freefall, que solo la explica.
+            $abrir = if ($programa) { Get-Apertura $frase }
+            if ($abrir) {
+                if (-not (Open-Programa $abrir.Programa)) { continue }
+                $programa = $abrir.Programa
+                Show-Modo $programa
+                if (-not $abrir.Resto) { continue }
+                $frase = $abrir.Resto
+                Write-Host "Orden para ${programa}: $frase" -ForegroundColor Cyan
             }
             if (-not (Confirm-Envio)) { continue }
             $lista = Get-ArgumentosFreefall $frase $programa
