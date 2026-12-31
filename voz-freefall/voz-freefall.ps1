@@ -1,6 +1,6 @@
 ﻿<#
   Voz para Freefall (Windows).
-  Di "oye, carata", espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
+  Di "hola, carata", espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
   Windows escucha en tu PC. Cuando un sonido se parece a la palabra, ese trozo va a Gemini, que
   confirma si lo era. Lo que dices tras el pitido también va a Gemini, que decide
   qué programa hace falta y qué hay que hacer en él. El script abre ese programa y le pasa la orden
@@ -21,7 +21,7 @@ param(
     [string[]]$Palabras = @('carata', 'karata', 'karate'),
     [double]$ParecidoMinimo = 0.25,  # a partir de aquí se le pregunta a Gemini si era la palabra
     # Solo si Gemini no contesta, decide el PC con estos dos:
-    [double]$Confianza = 0.5,        # para "oye carata"
+    [double]$Confianza = 0.5,        # para "hola carata"
     [double]$ConfianzaCorta = 0.8,   # para "carata" a secas, que se confunde más
     [int]$MaxPreguntasMinuto = 10    # tope de preguntas a Gemini sobre la palabra, para no gastar de más
 )
@@ -37,7 +37,7 @@ $script:Programa = ''     # programa que se maneja ahora
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
-$Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
+$Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'hola', 'hola para', 'hola nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
 
 function Find-Freefall([string]$Ruta) {
     if ($Ruta) {
@@ -231,7 +231,7 @@ function New-Oido {
             Select-Object -First 1
         if (-not $info) { throw 'Windows no tiene instalado el reconocimiento de voz.' }
         $oido = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
-        $opciones = New-Object System.Speech.Recognition.Choices (, [string[]](@($Palabras | ForEach-Object { "oye $_" }) + $Palabras + $Parecidas))
+        $opciones = New-Object System.Speech.Recognition.Choices (, [string[]](@($Palabras | ForEach-Object { "hola $_"; "oye $_" }) + $Palabras + $Parecidas))
         $frase = New-Object System.Speech.Recognition.GrammarBuilder
         $frase.Culture = $info.Culture
         $frase.Append($opciones)
@@ -259,7 +259,7 @@ function Stop-Oido($Oido) {
 
 # Decide el PC solo, con el parecido que da Windows.
 function Test-Confianza($Resultado) {
-    $minimo = if ($Resultado.Text -like 'oye *') { $Confianza } else { $ConfianzaCorta }
+    $minimo = if ($Resultado.Text -match '^(hola|oye) ') { $Confianza } else { $ConfianzaCorta }
     return $Resultado.Confidence -ge $minimo
 }
 
@@ -273,7 +273,7 @@ function Confirm-Palabra($Resultado) {
     try {
         $Resultado.Audio.WriteToWaveStream($sonido)
         $instruccion = @"
-Este audio puede ser alguien activando un asistente de voz con la frase "oye, $($Palabras[0])" o solo "$($Palabras[0])" (palabra inventada, parecida a "karate" o "barata").
+Este audio puede ser alguien activando un asistente de voz con la frase "hola, $($Palabras[0])", "oye, $($Palabras[0])" o solo "$($Palabras[0])" (palabra inventada, parecida a "karate" o "barata").
 Responde solo con JSON: {"oido": "lo que se oye", "activar": true o false}.
 "activar" es true si una persona dice esa frase o algo que suena casi igual, aunque la pronuncie mal o con acento. Es false si es otra conversación, un vídeo, música, ruido o silencio.
 "@
@@ -698,7 +698,7 @@ function Start-VozFreefall {
         Write-Host ''
         $oido = $null
         if ($conPalabra) { $oido = New-Oido; $conPalabra = [bool]$oido }
-        if ($oido) { Write-Host "Di 'oye, $($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
+        if ($oido) { Write-Host "Di 'hola, $($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
         else { Write-Host 'Pulsa Intro para hablar (S = salir).' }
         if ((Wait-Activacion $oido) -eq 'salir') { return }
         $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
