@@ -317,11 +317,12 @@ Eres el intérprete de un asistente de voz para Windows en español. El audio es
 Programa que se maneja ahora: $abierto.
 Responde solo con un objeto JSON con estos campos:
 - "frase": lo que ha dicho el usuario.
-- "accion": "abrir" si hay que abrir o cambiar a otro programa; "orden" si se hace en el programa actual; "prueba" si pide el modo de prueba; "nada" si no hay voz, no se entiende o no es una orden para el ordenador (conversación, vídeo, música).
+- "accion": "abrir" si hay que abrir o cambiar a otro programa; "orden" si se hace en el programa actual; "consulta" si pregunta por el estado de este PC y encaja con una de las consultas de abajo; "prueba" si pide el modo de prueba; "nada" si no hay voz, no se entiende o no es una orden para el ordenador (conversación, vídeo, música).
 - "nombres": con "abrir", nombres del programa en el menú Inicio de Windows, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
 - "proceso": con "abrir", nombre de su ejecutable sin .exe. Ejemplos: "notepad", "chrome", "mspaint".
 - "web": dirección https completa si basta con abrir una página conocida o una búsqueda; si no, "". Para páginas usa Chrome si el usuario no nombra otro navegador.
-- "orden": lo que queda por hacer dentro del programa una vez abierto, como instrucción clara y completa; "" si no queda nada.
+- "orden": lo que queda por hacer dentro del programa una vez abierto, como instrucción clara y completa; "" si no queda nada. Con la acción "orden" nunca va vacío.
+- "consulta": con "consulta", una de estas: "sesiones" (sesiones de usuario activas), "programas" (programas abiertos), "disco" (espacio libre), "memoria" (uso de memoria y qué gasta más), "bateria", "encendido" (cuánto lleva encendido).
 No añadas acciones que el usuario no haya pedido.
 "@
     $bytes = New-Peticion $instruccion ([IO.File]::ReadAllBytes($Archivo))
@@ -413,6 +414,41 @@ function Open-Programa($Plan) {
     return $proceso
 }
 
+# Consultas de solo lectura sobre este PC. Gemini solo elige el nombre; lo que se ejecuta está fijado aquí.
+function Get-Consulta([string]$Nombre) {
+    switch ($Nombre) {
+        'sesiones' {
+            # Cada sesión de usuario con escritorio tiene su propio explorer.exe.
+            $n = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty SessionId -Unique).Count
+            if ($n -eq 1) { 'Hay 1 sesión de usuario activa: la tuya.' } else { "Hay $n sesiones de usuario activas." }
+            Get-Consulta 'programas'
+        }
+        'programas' {
+            $v = @(Get-Process | Where-Object { $_.MainWindowTitle } | Sort-Object ProcessName)
+            "Hay $($v.Count) programas con ventana abierta:"
+            $v | ForEach-Object { "  - $($_.ProcessName): $($_.MainWindowTitle)" }
+        }
+        'disco' {
+            Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { 'Disco {0} {1:N0} GB libres de {2:N0} GB.' -f $_.DeviceID, ($_.FreeSpace / 1GB), ($_.Size / 1GB) }
+        }
+        'memoria' {
+            $so = Get-CimInstance Win32_OperatingSystem
+            'Memoria en uso: {0:N1} GB de {1:N1} GB. Lo que más gasta:' -f (($so.TotalVisibleMemorySize - $so.FreePhysicalMemory) / 1MB), ($so.TotalVisibleMemorySize / 1MB)
+            Get-Process | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ Nombre = $_.Name; Uso = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum } } |
+                Sort-Object Uso -Descending | Select-Object -First 5 | ForEach-Object { '  - {0}: {1:N1} GB' -f $_.Nombre, ($_.Uso / 1GB) }
+        }
+        'bateria' {
+            $b = Get-CimInstance Win32_Battery | Select-Object -First 1
+            if ($b) { "Batería al $($b.EstimatedChargeRemaining)%." } else { 'Este PC no tiene batería.' }
+        }
+        'encendido' {
+            $t = (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+            "El PC lleva encendido $($t.Days) días, $($t.Hours) horas y $($t.Minutes) minutos."
+        }
+        default { 'Esa consulta todavía no sé hacerla.' }
+    }
+}
+
 function Show-Modo {
     if ($script:Prueba) { Write-Host 'MODO DE PRUEBA: Freefall solo enseñará lo que haría.' -ForegroundColor Green }
     else { Write-Host 'MODO REAL: Freefall actuará de verdad. Esc dos veces lo para.' -ForegroundColor Yellow }
@@ -454,9 +490,14 @@ function Start-VozFreefall {
             $plan = Get-Plan $wav $clave $programa
             $frase = Format-Frase ([string]$plan.frase)
             $orden = Format-Frase ([string]$plan.orden)
-            if ($plan.accion -notin 'abrir', 'orden', 'prueba') { Write-Host "No he oído ninguna orden. $frase"; continue }
+            if ($plan.accion -notin 'abrir', 'orden', 'consulta', 'prueba') { Write-Host "No he oído ninguna orden. $frase"; continue }
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
             if ($plan.accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; continue }
+
+            if ($plan.accion -eq 'consulta') {
+                Get-Consulta $plan.consulta | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+                continue
+            }
 
             $abrir = $plan.accion -eq 'abrir'
             if ($abrir) { Write-Host "  Abrir: $(@($plan.nombres)[0]) $($plan.web)" -ForegroundColor Cyan }
