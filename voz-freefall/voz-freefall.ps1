@@ -1,6 +1,6 @@
 ﻿<#
   Voz para Freefall (Windows).
-  Di la palabra clave ("carata"), espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
+  Di "oye, carata", espera el pitido y da la orden. También puedes pulsar Intro en vez de decir la palabra.
   La palabra la reconoce Windows en tu PC. Solo lo que dices tras el pitido va a Gemini,
   que lo pasa a texto; después la frase se envía a freefall-windows.
   Sin -App: modo de prueba (Freefall enseña lo que haría, no toca nada).
@@ -8,17 +8,22 @@
 #>
 param(
     [string]$App = '',
-    [string[]]$Modelos = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-transcribe', 'gemini-3-flash-preview', 'gemini-flash-latest'),
+    [string[]]$Modelos = @('gemini-3.5-transcribe', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-flash-latest'),
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
-    [int]$EsperaSegundos = 20,
+    [int]$EsperaSegundos = 12,
     [string[]]$Palabras = @('carata', 'karata', 'karate'),
-    [double]$Confianza = 0.4
+    [double]$Confianza = 0.6,        # para "oye carata"
+    [double]$ConfianzaCorta = 0.8    # para "carata" a secas, que se confunde más
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las peticiones en Windows PowerShell
 $SinVoz = 'SIN_VOZ'
+$script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
+
+# Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
+$Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
 
 # Cómo se dice cada programa (sin acentos) y cómo se llama su .exe. '' = modo de prueba.
 $Programas = @{
@@ -111,7 +116,7 @@ function Update-Escucha($Estado, [int]$Volumen) {
 # Empieza a grabar. Devuelve $true si además se puede medir el volumen para saber cuándo te callas.
 # 'record' puede dar el fallo de "dispositivo en uso" más tarde, al medir: por eso se prueban las dos cosas.
 function Start-Grabacion {
-    foreach ($intento in 1..8) {
+    if ($script:Mide) { foreach ($intento in 1..4) {
         try {
             [void](Invoke-Mci 'record vozff')
             Start-Sleep -Milliseconds 150
@@ -122,7 +127,8 @@ function Start-Grabacion {
             try { [void](Invoke-Mci 'stop vozff') } catch { }
             Start-Sleep -Milliseconds 250   # el micrófono puede tardar un poco en quedar libre
         }
-    }
+    } }
+    $script:Mide = $false
     [void](Invoke-Mci 'record vozff')
     return $false
 }
@@ -134,7 +140,7 @@ function Save-Voz([string]$Archivo) {
         $mide = Start-Grabacion
         [Console]::Beep(880, 150)
         if ($mide) { Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red }
-        else { Write-Host 'ESCUCHANDO 8 segundos... di la orden (o pulsa Intro al terminar).' -ForegroundColor Red }
+        else { Write-Host 'ESCUCHANDO 6 segundos... di la orden (o pulsa Intro al terminar).' -ForegroundColor Red }
         Start-Sleep -Milliseconds 300   # que el eco del pitido no cuente como voz
         $estado = New-Escucha
         $reloj = [Diagnostics.Stopwatch]::StartNew()
@@ -145,7 +151,7 @@ function Save-Voz([string]$Archivo) {
                 if (Update-Escucha $estado $volumen) { break }
             }
             else {
-                if ($reloj.Elapsed.TotalSeconds -ge 8) { break }
+                if ($reloj.Elapsed.TotalSeconds -ge 6) { break }
                 Start-Sleep -Milliseconds 50
             }
         }
@@ -169,7 +175,7 @@ function New-Oido {
             Select-Object -First 1
         if (-not $info) { throw 'Windows no tiene instalado el reconocimiento de voz.' }
         $oido = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
-        $opciones = New-Object System.Speech.Recognition.Choices (, $Palabras)
+        $opciones = New-Object System.Speech.Recognition.Choices (, [string[]](@($Palabras | ForEach-Object { "oye $_" }) + $Palabras + $Parecidas))
         $frase = New-Object System.Speech.Recognition.GrammarBuilder
         $frase.Culture = $info.Culture
         $frase.Append($opciones)
@@ -201,11 +207,14 @@ function Test-Palabra {
         Remove-Event -EventIdentifier $e.EventIdentifier
         $r = $e.SourceEventArgs.Result
         $parecido = [int](100 * $r.Confidence)
-        if ($e.SourceIdentifier -eq 'vozff.oido' -and $r.Confidence -ge $Confianza) {
-            Write-Host "  Palabra clave oída (parecido $parecido%)." -ForegroundColor Green
-            return $true
+        if ($e.SourceIdentifier -eq 'vozff.oido' -and $r.Text -notin $Parecidas) {
+            $minimo = if ($r.Text -like 'oye *') { $Confianza } else { $ConfianzaCorta }
+            if ($r.Confidence -ge $minimo) {
+                Write-Host "  Palabra clave oída: $($r.Text) (parecido $parecido%)." -ForegroundColor Green
+                return $true
+            }
+            Write-Host "  Casi: he oído '$($r.Text)' (parecido $parecido%, hace falta $([int](100 * $minimo))%)." -ForegroundColor DarkGray
         }
-        Write-Host "  He oído algo, pero no me parece la palabra clave (parecido $parecido%)." -ForegroundColor DarkGray
     }
     return $false
 }
@@ -291,6 +300,7 @@ function ConvertTo-Frase([string]$Archivo, [string]$Clave) {
                 continue
             }
             $partes = @($r.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
+            $script:Modelos = @($modelo) + @($Modelos | Where-Object { $_ -ne $modelo })   # la próxima vez, primero el que contesta
             return (@($partes | ForEach-Object { $_.text }) -join ' ')
         }
         if (-not $ocupados) { break }
@@ -322,10 +332,11 @@ function Get-Apertura([string]$Frase) {
     }
 }
 
-# Abre el programa si no lo está ya y espera a que tenga ventana. Devuelve $false si no se puede.
-function Open-Programa([string]$Programa) {
+# Abre el programa y espera a que tenga ventana. Devuelve $false si no se puede.
+# Con -SoloSiFalta no hace nada si ya está abierto.
+function Open-Programa([string]$Programa, [switch]$SoloSiFalta) {
     $conVentana = { Get-Process -Name $Programa -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } }
-    if (& $conVentana) { return $true }
+    if ($SoloSiFalta -and (& $conVentana)) { return $true }
     $orden = switch ($Programa) { 'CalculatorApp' { 'calc' } 'spotify' { 'spotify:' } default { $Programa } }
     Write-Host "Abriendo $Programa..."
     try { Start-Process $orden }
@@ -364,7 +375,7 @@ function Start-VozFreefall {
         Write-Host ''
         $oido = $null
         if ($conPalabra) { $oido = New-Oido; $conPalabra = [bool]$oido }
-        if ($oido) { Write-Host "Di '$($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
+        if ($oido) { Write-Host "Di 'oye, $($Palabras[0])' y espera el pitido, o pulsa Intro (S = salir)." }
         else { Write-Host 'Pulsa Intro para hablar (S = salir).' }
         if ((Wait-Activacion $oido) -eq 'salir') { return }
         $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
@@ -378,7 +389,7 @@ function Start-VozFreefall {
             if ($destino) {
                 if ($Programas.ContainsKey($destino)) {
                     $nuevo = $Programas[$destino]
-                    if (-not $nuevo -or (Open-Programa $nuevo)) { $programa = $nuevo }
+                    if (-not $nuevo -or (Open-Programa $nuevo -SoloSiFalta)) { $programa = $nuevo }
                     Show-Modo $programa
                     continue
                 }
