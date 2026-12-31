@@ -18,6 +18,10 @@ param(
     [string[]]$ModelosPlan = @('gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'),
     # Más listos, pero con muy pocas peticiones gratis: solo si los anteriores no contestan o un paso ha fallado.
     [string[]]$ModelosListos = @('gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.6-flash'),
+    # Modelos de Ollama que entienden audio, el preferido primero. Se usa el que esté descargado.
+    [string[]]$ModelosOllama = @('gemma4:e4b', 'gemma4:e2b'),
+    [string]$DireccionOllama = 'http://127.0.0.1:11434',
+    [int]$EsperaOllama = 180,        # la primera vez tiene que cargar el modelo
     [int]$MaxPasos = 5,
     [int]$MaxPasosLargo = 25,        # en los trabajos largos
     [int]$EsperaLarga = 60,          # segundos que espera un trabajo largo si Gemini no contesta
@@ -42,6 +46,7 @@ $script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
 $script:Descanso = @{}   # hasta cuándo no se usa cada modelo que ha llegado a su límite
 $script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
 $script:VozOida = $false  # si en la última grabación se distinguía una voz
+$script:Cerebro = 'auto'
 $script:Tarea = ''        # el trabajo largo que se está haciendo, si hay uno
 $script:Paso = 1
 $script:Programa = ''     # programa que se maneja ahora
@@ -50,6 +55,7 @@ $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al gr
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
 $Parecidas = @('carta', 'cara', 'barata', 'catarata', 'corbata', 'patata', 'pirata', 'garrafa', 'caradura', 'cada', 'para', 'nada', 'hola', 'hola para', 'hola nada', 'oye', 'oye para', 'oye nada', 'calata', 'la rata', 'claro', 'vale')
+$ArchivoModelo = Join-Path $PSScriptRoot 'modelo.txt'     # quién entiende las órdenes: auto, gemini u ollama
 $ArchivoVoz = Join-Path $PSScriptRoot 'voz.json'           # voz y velocidad elegidas
 $ArchivoPalabra = Join-Path $PSScriptRoot 'palabra.txt'   # la palabra clave elegida por voz; bórralo para volver a "carata"
 
@@ -538,6 +544,7 @@ function Test-Confianza($Resultado) {
 
 # Gemini escucha el trozo de sonido y dice si era la palabra clave. Si no puede contestar, decide el PC.
 function Confirm-Palabra($Resultado) {
+    if ($script:Cerebro -eq 'ollama') { return (Test-Confianza $Resultado) }   # que el audio no salga del PC
     $ahora = Get-Date
     $script:Preguntas = @($script:Preguntas | Where-Object { ($ahora - $_).TotalSeconds -lt 60 })
     if ($script:Preguntas.Count -ge $MaxPreguntasMinuto) { return (Test-Confianza $Resultado) }
@@ -667,11 +674,9 @@ function Get-Abiertos {
 }
 
 # Gemini decide el siguiente paso. Con audio es una orden nueva; sin audio sigue con la que estaba en marcha.
-function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual, [switch]$Listo) {
-    $wav = $null
-    if ($Archivo) { $wav = [IO.File]::ReadAllBytes($Archivo) }
-    if ($wav) { $tarea = 'El audio es una orden nueva del usuario. Puede haber ruido o palabras mal pronunciadas: deduce lo que quiere decir (por ejemplo, "abre el trono" es "abre Chrome").' }
-    else { $tarea = 'No hay audio: sigue con la última orden del historial. Mira qué se ha hecho y qué ha fallado, y decide el siguiente paso. Si algo ha fallado, prueba de otra forma, no repitas lo mismo. Si ya está cumplida o no se puede, usa "fin".' }
+$TareaSeguir = 'No hay audio: sigue con la última orden del historial. Mira qué se ha hecho y qué ha fallado, y decide el siguiente paso. Si algo ha fallado, prueba de otra forma, no repitas lo mismo. Si ya está cumplida o no se puede, usa "fin".'
+
+function Get-Instruccion([string]$tarea, [string]$Actual) {
     if (-not $Actual) { $Actual = 'ninguno' }
     $pasado = '(vacío)'
     if ($script:Historial) { $pasado = $script:Historial -join "`n" }
@@ -710,6 +715,7 @@ Acciones posibles ("accion"):
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
 - "voz": cambia la voz con la que habla el asistente o su velocidad.
 - "largo": el usuario quiere encargar un trabajo largo pero todavía no ha dicho cuál. Se le pedirá que lo explique. Si ya lo ha explicado, empieza con la acción que toque y pon "largo" en true.
+- "modelo": cambia la inteligencia artificial que entiende las órdenes, si lo pide.
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
@@ -725,12 +731,103 @@ Responde solo con un objeto JSON con estos campos (los que no hagan falta, vací
 - "raton": en "raton", lista de gestos en orden, solo los pedidos. Gestos: "arriba", "abajo", "izquierda", "derecha", "centro", "esquina-arriba-izquierda", "esquina-arriba-derecha", "esquina-abajo-izquierda", "esquina-abajo-derecha", "clic", "doble-clic", "clic-derecho", "rueda-abajo", "rueda-arriba". A los de mover y a la rueda se les puede añadir " poco" o " mucho". Ejemplo: ["derecha mucho", "clic"].
 - "palabra": en "palabra", la palabra nueva tal como suena en español, solo si el usuario la ha dicho; si no, "".
 - "voz": en "voz", una de estas: "otra" (la siguiente voz), "mujer", "hombre", "rapida" (más rápido), "lenta" (más despacio) o "normal" (velocidad normal).
+- "modelo": en "modelo": "gemini", "ollama" (la local, la de este PC) o "auto" (automático).
 - "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
 - "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
 - "largo": true si lo pedido necesita más de cinco pasos o el usuario dice que es un trabajo largo; si no, false.
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
 "@
-    $bytes = New-Peticion $instruccion $wav
+    return $instruccion
+}
+
+# --- Ollama: un modelo que funciona en este PC, sin internet ni límite de uso ---
+
+function Invoke-Ollama([string]$Ruta, [byte[]]$Cuerpo, [string]$Tipo, [int]$Segundos) {
+    $p = @{ UseBasicParsing = $true; TimeoutSec = $Segundos; Uri = "$DireccionOllama$Ruta" }
+    if ($Cuerpo) { $p += @{ Method = 'Post'; Body = $Cuerpo; ContentType = $Tipo } }
+    $r = Invoke-WebRequest @p
+    # Windows PowerShell lee mal las tildes si no se le dice que es UTF-8.
+    return ([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json)
+}
+
+# El primero de $ModelosOllama que esté descargado, o '' si Ollama no está abierto o no tiene ninguno.
+function Get-ModeloOllama {
+    try { $hay = @((Invoke-Ollama '/api/tags' $null '' 4).models | ForEach-Object { $_.name }) } catch { return '' }
+    foreach ($m in $ModelosOllama) { if ($hay -contains $m) { return $m } }
+    return ''
+}
+
+function Get-ModeloObligado {
+    $m = Get-ModeloOllama
+    if (-not $m) {
+        Write-Host "  Abre Ollama y descarga un modelo con:  ollama pull $($ModelosOllama[-1])" -ForegroundColor Yellow
+        throw 'Ollama no está abierto o le falta el modelo. Te he escrito cómo descargarlo.'
+    }
+    return $m
+}
+
+# Pasa la grabación a texto dentro del PC.
+function ConvertTo-TextoLocal([string]$Archivo, [string]$Modelo) {
+    $borde = 'vozff' + [guid]::NewGuid().ToString('N')
+    $cabeza = ''
+    foreach ($campo in @(@('model', $Modelo), @('language', 'es'), @('response_format', 'json'))) {
+        $cabeza += "--$borde`r`nContent-Disposition: form-data; name=`"$($campo[0])`"`r`n`r`n$($campo[1])`r`n"
+    }
+    $cabeza += "--$borde`r`nContent-Disposition: form-data; name=`"file`"; filename=`"orden.wav`"`r`nContent-Type: audio/wav`r`n`r`n"
+    $m = New-Object IO.MemoryStream
+    foreach ($parte in @([Text.Encoding]::UTF8.GetBytes($cabeza)), @([IO.File]::ReadAllBytes($Archivo)), @([Text.Encoding]::UTF8.GetBytes("`r`n--$borde--`r`n"))) {
+        $m.Write([byte[]]$parte, 0, $parte.Length)
+    }
+    return ([string](Invoke-Ollama '/v1/audio/transcriptions' $m.ToArray() "multipart/form-data; boundary=$borde" $EsperaOllama).text).Trim()
+}
+
+function Get-PlanOllama([string]$Archivo, [string]$Actual) {
+    $modelo = Get-ModeloObligado
+    Write-Host "  Pensando en tu PC con $modelo (la primera vez tarda más)..."
+    try {
+        $dicho = ''
+        $tarea = $TareaSeguir
+        if ($Archivo) {
+            $dicho = ConvertTo-TextoLocal $Archivo $modelo
+            if ($dicho -notmatch '\p{L}') { return [pscustomobject]@{ accion = 'nada' } }
+            $tarea = "Orden nueva del usuario, transcrita automáticamente (puede tener palabras equivocadas; deduce lo que quiere decir): `"$($dicho -replace '\s+', ' ')`""
+        }
+        $cuerpo = @{
+            model      = $modelo
+            messages   = @(@{ role = 'user'; content = (Get-Instruccion $tarea $Actual) })
+            format     = 'json'
+            stream     = $false
+            think      = $false
+            keep_alive = '30m'
+            options    = @{ num_ctx = 8192; temperature = 0.1 }
+        } | ConvertTo-Json -Depth 8
+        $r = Invoke-Ollama '/api/chat' ([Text.Encoding]::UTF8.GetBytes($cuerpo)) 'application/json; charset=utf-8' $EsperaOllama
+    }
+    catch { throw "Ollama ha fallado: $($_.Exception.Message)" }
+    try { $plan = $r.message.content | ConvertFrom-Json } catch { $plan = $null }
+    if (-not $plan.accion) { throw 'Ollama ha contestado algo que no entiendo. Prueba otra vez o di "usa Gemini".' }
+    if ($dicho) { $plan | Add-Member -NotePropertyName frase -NotePropertyValue $dicho -Force }
+    return $plan
+}
+
+$NombresCerebro = @{ auto = 'automático: Gemini, y Ollama si Gemini no puede'; gemini = 'solo Gemini'; ollama = 'solo Ollama, en este PC' }
+
+function Edit-Cerebro([string]$Cual) {
+    if (-not $NombresCerebro.ContainsKey($Cual)) { throw 'No he entendido qué modelo quieres: Gemini, Ollama o automático.' }
+    if ($Cual -eq 'ollama') { [void](Get-ModeloObligado) }
+    $script:Cerebro = $Cual
+    Set-Content -LiteralPath $ArchivoModelo -Value $Cual -Encoding UTF8
+    Add-Historial "Hecho: modelo cambiado a $($NombresCerebro[$Cual])."
+    Write-Aviso "Modelo cambiado: $($NombresCerebro[$Cual])." 'Green'
+}
+
+function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual, [switch]$Listo) {
+    if ($script:Cerebro -eq 'ollama') { return (Get-PlanOllama $Archivo $Actual) }
+    $wav = $null
+    if ($Archivo) { $wav = [IO.File]::ReadAllBytes($Archivo) }
+    if ($wav) { $tarea = 'El audio es una orden nueva del usuario. Puede haber ruido o palabras mal pronunciadas: deduce lo que quiere decir (por ejemplo, "abre el trono" es "abre Chrome").' }
+    else { $tarea = $TareaSeguir }
+    $bytes = New-Peticion (Get-Instruccion $tarea $Actual) $wav
 
     $ultimo = ''
     $lista = if ($Listo) { $ModelosListos + $ModelosPlan } else { $ModelosPlan + $ModelosListos }
@@ -768,6 +865,11 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
             }
             try { return (ConvertFrom-Gemini $r) }
             catch { throw 'Gemini ha contestado algo que no entiendo. Prueba otra vez.' }
+        }
+        # Si hay un modelo en el PC, no hace falta esperar a que Gemini quede libre.
+        if ($script:Cerebro -eq 'auto' -and (Get-ModeloOllama)) {
+            Write-Host '  Gemini no puede ahora; uso Ollama.' -ForegroundColor Yellow
+            return (Get-PlanOllama $Archivo $Actual)
         }
         if (-not $ocupados) { break }
         $pendientes = $ocupados
@@ -959,6 +1061,7 @@ function Read-Palabra {
     $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
     try {
         Save-Voz $wav 6
+        if ($script:Cerebro -eq 'ollama') { return (ConvertTo-TextoLocal $wav (Get-ModeloObligado)) }
         $peticion = New-Peticion 'El usuario dice qué palabra o frase corta quiere usar para activar su asistente de voz. Puede ser inventada: escríbela tal como suena en español. Responde solo con JSON: {"palabra": "..."}, sin "hola" ni otras palabras de relleno. Si no se oye ninguna, {"palabra": ""}.' ([IO.File]::ReadAllBytes($wav))
         foreach ($modelo in @(Get-Libres ($ModelosPlan + $ModelosListos))) {
             try { return [string](ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave $EsperaSegundos)).palabra } catch { continue }
@@ -1115,6 +1218,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
         return
     }
     if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
+    if ($accion -eq 'modelo') { Edit-Cerebro ([string]$Plan.modelo).ToLowerInvariant(); return }
     if ($accion -eq 'voz') { Edit-Voz ([string]$Plan.voz); return }
     if ($accion -eq 'palabra') { Edit-Palabra ([string]$Plan.palabra); return }
     $sistema = $null
@@ -1209,7 +1313,7 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
     $explicado = $false
     try {
         $plan = Get-Plan $Wav $Clave $script:Programa
-        if ($plan.accion -eq 'nada' -and $script:VozOida) {
+        if ($plan.accion -eq 'nada' -and $script:VozOida -and $script:Cerebro -ne 'ollama') {
             Write-Host '  Se oye una voz, pero no la ha entendido. Pregunto a un modelo más listo.'
             $plan = Get-Plan $Wav $Clave $script:Programa -Listo
         }
@@ -1270,6 +1374,11 @@ function Start-VozFreefall {
     Show-Modo
     Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "quiero cambiar la palabra secreta", "quiero un trabajo largo".'
 
+    if (Test-Path -LiteralPath $ArchivoModelo) {
+        $guardado = "$(Get-Content -LiteralPath $ArchivoModelo -Encoding UTF8 | Select-Object -First 1)".Trim().ToLowerInvariant()
+        if ($NombresCerebro.ContainsKey($guardado)) { $script:Cerebro = $guardado }
+    }
+    Write-Host "Modelo: $($NombresCerebro[$script:Cerebro]). Para cambiarlo di 'usa Gemini', 'usa Ollama' o 'automático'."
     if ((Test-Path -LiteralPath $ArchivoPalabra) -and -not $PalabrasFijas) {
         $guardada = "$(Get-Content -LiteralPath $ArchivoPalabra -Encoding UTF8 | Select-Object -First 1)"
         try { Set-Palabra (Format-Palabra $guardada) } catch { Write-Host 'La palabra guardada no vale; uso "carata".' -ForegroundColor Yellow }
