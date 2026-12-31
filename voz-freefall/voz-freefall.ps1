@@ -10,6 +10,7 @@
 param(
     [string]$App = '',
     [switch]$Prueba,
+    [switch]$Mudo,                   # sin respuestas habladas
     [string[]]$Modelos = @('gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-flash-latest'),
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
@@ -81,6 +82,57 @@ public static extern bool mciGetErrorString(int code, System.Text.StringBuilder 
     return $texto.ToString()
 }
 
+# Crea en memoria un WAV con las notas indicadas, de 0,15 s cada una.
+function New-Tono([int[]]$Notas) {
+    $hz = 22050
+    $n = [int]($hz * 0.15)
+    $mem = New-Object System.IO.MemoryStream
+    $w = New-Object System.IO.BinaryWriter $mem
+    $datos = 2 * $n * $Notas.Count
+    $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $w.Write([int](36 + $datos)); $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+    $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]1); $w.Write([int]$hz); $w.Write([int](2 * $hz)); $w.Write([int16]2); $w.Write([int16]16)
+    $w.Write([Text.Encoding]::ASCII.GetBytes('data')); $w.Write([int]$datos)
+    foreach ($nota in $Notas) {
+        for ($i = 0; $i -lt $n; $i++) {
+            $borde = [Math]::Min(1, [Math]::Min($i, $n - $i) / 300)   # entrada y salida suaves, sin chasquidos
+            $w.Write([int16](18000 * $borde * [Math]::Sin(2 * [Math]::PI * $nota * $i / $hz)))
+        }
+    }
+    $w.Flush()
+    return , $mem.ToArray()
+}
+
+# Suena por la salida de audio predeterminada. [Console]::Beep no se oye en muchos equipos.
+function Invoke-Pitido {
+    try {
+        $altavoz = New-Object System.Media.SoundPlayer (New-Object System.IO.MemoryStream (, $script:Pitido))
+        $altavoz.PlaySync()
+        $altavoz.Dispose()
+    }
+    catch { [Console]::Beep(880, 150) }
+}
+
+# Dice el texto con la voz de Windows, en español si la hay. Si no puede, sigue en silencio.
+function Invoke-Voz([string]$Texto) {
+    if ($Mudo -or -not $Texto) { return }
+    try {
+        if (-not $script:Voz) {
+            Add-Type -AssemblyName System.Speech
+            $script:Voz = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $es = $script:Voz.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es*' } | Select-Object -First 1
+            if ($es) { $script:Voz.SelectVoice($es.VoiceInfo.Name) }
+        }
+        $script:Voz.Speak($Texto)
+    }
+    catch { $script:Mudo = $true; Write-Host "La voz de Windows no está disponible: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
+# Escribe un aviso y lo dice en voz alta.
+function Write-Aviso([string]$Texto, [string]$Color = 'Gray') {
+    Write-Host $Texto -ForegroundColor $Color
+    Invoke-Voz $Texto
+}
+
 # Devuelve la tecla pulsada, o nada si no hay ninguna.
 function Read-Tecla {
     if ([Console]::KeyAvailable) { return [string][Console]::ReadKey($true).Key }
@@ -137,7 +189,7 @@ function Save-Voz([string]$Archivo) {
     try {
         [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
         $mide = Start-Grabacion
-        [Console]::Beep(880, 150)
+        Invoke-Pitido
         if ($mide) { Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red }
         else { Write-Host 'ESCUCHANDO 6 segundos... di la orden (o pulsa Intro al terminar).' -ForegroundColor Red }
         Start-Sleep -Milliseconds 300   # que el eco del pitido no cuente como voz
@@ -462,7 +514,9 @@ function Get-ArgumentosFreefall([string]$Frase, [string]$Programa) {
 function Send-Frase([string]$Exe, [string]$Frase, [string]$Programa) {
     $lista = Get-ArgumentosFreefall $Frase $Programa
     & $Exe @lista
-    if ($LASTEXITCODE -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $LASTEXITCODE). Mira el texto de arriba." -ForegroundColor Yellow }
+    if ($LASTEXITCODE -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $LASTEXITCODE). Mira el texto de arriba." -ForegroundColor Yellow; Invoke-Voz 'Freefall no ha podido terminar.' }
+    elseif ($script:Prueba) { Invoke-Voz 'Prueba terminada. No he tocado nada.' }
+    else { Invoke-Voz 'Hecho.' }
 }
 
 function Start-VozFreefall {
@@ -475,6 +529,8 @@ function Start-VozFreefall {
     Show-Modo
     Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "modo de prueba".'
 
+    $script:Pitido = New-Tono 660, 990   # se prepara ya, para que no tarde al ir a usarlo
+    Invoke-Voz "Listo. Di oye $($Palabras[0])."
     $conPalabra = $true
     while ($true) {
         Write-Host ''
@@ -490,27 +546,33 @@ function Start-VozFreefall {
             $plan = Get-Plan $wav $clave $programa
             $frase = Format-Frase ([string]$plan.frase)
             $orden = Format-Frase ([string]$plan.orden)
-            if ($plan.accion -notin 'abrir', 'orden', 'consulta', 'prueba') { Write-Host "No he oído ninguna orden. $frase"; continue }
+            if ($plan.accion -notin 'abrir', 'orden', 'consulta', 'prueba') { Write-Aviso 'No he oído ninguna orden.'; continue }
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
-            if ($plan.accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; continue }
+            if ($plan.accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; continue }
 
             if ($plan.accion -eq 'consulta') {
-                Get-Consulta $plan.consulta | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+                $lineas = @(Get-Consulta $plan.consulta)
+                $lineas | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+                Invoke-Voz (@($lineas | Where-Object { $_ -notlike '  -*' }) -join ' ')   # las listas largas, solo escritas
                 continue
             }
 
             $abrir = $plan.accion -eq 'abrir'
             if ($abrir) { Write-Host "  Abrir: $(@($plan.nombres)[0]) $($plan.web)" -ForegroundColor Cyan }
             if ($orden) { Write-Host "  Hacer: $orden" -ForegroundColor Cyan }
-            if (-not $abrir -and -not $orden) { Write-Host 'No sé qué tengo que hacer. Dilo de otra forma.'; continue }
-            if (-not $abrir -and -not $programa -and -not $script:Prueba) { Write-Host 'Dime también en qué programa. Ejemplo: "abre el Bloc de notas y escribe hola".'; continue }
+            if (-not $abrir -and -not $orden) { Write-Aviso 'No sé qué tengo que hacer. Dilo de otra forma.'; continue }
+            if (-not $abrir -and -not $programa -and -not $script:Prueba) { Write-Aviso 'Dime también en qué programa. Ejemplo: "abre el Bloc de notas y escribe hola".'; continue }
+            $dicho = @()
+            if ($abrir) { $dicho += "Abro $(@($plan.nombres)[0])." }
+            if ($orden) { $dicho += "Voy a hacer esto: $orden." }
+            Invoke-Voz ($dicho -join ' ')
             if (-not (Confirm-Envio)) { continue }
 
             if ($script:Prueba) { Send-Frase $exe $frase ''; continue }
             if ($abrir) { $programa = Open-Programa $plan }
             if ($orden) { Send-Frase $exe $orden $programa }
         }
-        catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+        catch { Write-Aviso $_.Exception.Message 'Red' }
         finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
     }
 }
