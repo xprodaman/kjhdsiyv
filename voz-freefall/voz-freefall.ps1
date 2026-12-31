@@ -33,6 +33,7 @@ $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las 
 $Prohibidos = @('cmd', 'powershell', 'powershell_ise', 'pwsh', 'windowsterminal', 'wt', 'regedit', 'mmc', 'wscript', 'cscript', 'mshta', 'taskmgr')
 $Navegadores = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 $script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
+$script:Descanso = @{}   # hasta cuándo no se usa cada modelo que ha llegado a su límite
 $script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
 $script:Programa = ''     # programa que se maneja ahora
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
@@ -348,7 +349,7 @@ Responde solo con JSON: {"oido": "lo que se oye", "activar": true o false}.
 "@
         $peticion = New-Peticion $instruccion $sonido.ToArray()
         $r = $null
-        foreach ($modelo in @($Modelos | Select-Object -First 3)) {
+        foreach ($modelo in @(Get-Libres $Modelos | Select-Object -First 3)) {
             try { $r = ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave 5) } catch { continue }
             if ($r.activar -is [bool]) { break }
         }
@@ -431,6 +432,12 @@ function Invoke-Gemini([string]$Modelo, [byte[]]$Cuerpo, [string]$Clave, [int]$S
         -Uri "https://generativelanguage.googleapis.com/v1beta/models/${Modelo}:generateContent"
 }
 
+# Modelos que se pueden usar ya. Los que han llegado a su límite descansan un rato.
+function Get-Libres([string[]]$Lista) {
+    $libres = @($Lista | Where-Object { -not $script:Descanso[$_] -or (Get-Date) -gt $script:Descanso[$_] })
+    if ($libres) { $libres } else { $Lista }
+}
+
 function ConvertFrom-Gemini($Respuesta) {
     $partes = @($Respuesta.candidates)[0].content.parts | Where-Object { $_.text -and -not $_.thought }
     $json = (@($partes | ForEach-Object { $_.text }) -join '') -replace '^\s*```(?:json)?|```\s*$', ''
@@ -469,7 +476,8 @@ Acciones posibles ("accion"):
 - "abrir": abre un programa o una web, o pasa a manejar un programa ya abierto. Puede llevar una "orden" para hacer dentro.
 - "orden": un agente que ve la ventana y usa ratón y teclado hace algo dentro del programa que se maneja ahora. No puede salir de ese programa ni usar atajos del sistema.
 - "cerrar": cierra un programa entero, con todas sus ventanas y pestañas. Una sola pestaña o documento se cierra con "orden".
-- "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria", "bateria" o "encendido".
+- "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria" (cuánta se usa y qué gasta más), "bateria", "encendido" (cuánto lleva), "windows" (versión de Windows), "equipo" (nombre, procesador, memoria y gráfica) o "red" (conexión y dirección IP). Es lo más rápido y fiable: úsala siempre que sirva, en vez de abrir un programa.
+- Para cualquier página de Configuración de Windows usa "abrir" con "proceso" "SystemSettings", "nombres" ["Configuración"] y en "web" su dirección, por ejemplo "ms-settings:display", "ms-settings:sound", "ms-settings:bluetooth", "ms-settings:about" o "ms-settings:" para el inicio.
 - "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
 - "prueba": activa el modo de prueba, si lo pide.
 - "palabra": cambia la palabra clave que activa al asistente (el usuario puede llamarla palabra secreta), si lo pide.
@@ -494,7 +502,7 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
     $bytes = New-Peticion $instruccion $wav
 
     $ultimo = ''
-    $pendientes = $ModelosPlan
+    $pendientes = @(Get-Libres $ModelosPlan)
     foreach ($pausa in 0, 3, 8) {
         if ($pausa) {
             Write-Host "  Espero $pausa segundos y lo intento otra vez..."
@@ -515,11 +523,12 @@ No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borre
                 $ultimo = switch ($estado) {
                     404 { 'modelo no disponible para tu clave (404)' }
                     503 { 'Gemini está saturado ahora mismo (503)' }
-                    429 { 'límite de uso alcanzado (429)' }
+                    429 { 'has llegado al límite de uso de este modelo (429)' }
                     0 { "sin respuesta: $motivo" }
                     default { "error de Gemini ($estado)" }
                 }
                 Write-Host "  $ultimo" -ForegroundColor Yellow
+                if ($estado -eq 429) { $script:Descanso[$modelo] = (Get-Date).AddMinutes(2) }
                 if ($estado -in 429, 500, 503) { $ocupados += $modelo }
                 continue
             }
@@ -563,6 +572,12 @@ function Open-Programa($Plan) {
     $proceso = [string]$Plan.proceso -replace '\.exe$', ''
     if ($proceso -notmatch '^[\w.+-]{1,60}$') { throw 'No he entendido qué programa abrir.' }
     if ($proceso -in $Prohibidos) { throw "Por seguridad, '$proceso' no se abre por voz." }
+    if ([string]$Plan.web -like 'ms-settings:*') {
+        if ($Plan.web -notmatch '^ms-settings:[a-z0-9-]*$') { throw 'Esa página de Configuración no es válida.' }
+        Start-Process $Plan.web
+        Start-Sleep -Seconds 2
+        return 'SystemSettings'
+    }
     # Si ya está abierto y solo hay que hacer algo dentro, no se abre otra ventana.
     if ($Plan.orden -and -not $Plan.web -and (Get-ConVentana $proceso)) { return $proceso }
     $destino = Find-Programa @($Plan.nombres) $proceso
@@ -649,6 +664,23 @@ function Get-Consulta([string]$Nombre) {
         'encendido' {
             $t = (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
             "El PC lleva encendido $($t.Days) días, $($t.Hours) horas y $($t.Minutes) minutos."
+        }
+        'windows' {
+            $so = Get-CimInstance Win32_OperatingSystem
+            $v = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DisplayVersion
+            "Tienes $($so.Caption -replace '^Microsoft ', ''), versión $v, compilación $($so.BuildNumber)."
+        }
+        'equipo' {
+            $e = Get-CimInstance Win32_ComputerSystem
+            "Este ordenador se llama $($e.Name)."
+            "Procesador: $("$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)".Trim())."
+            'Memoria: {0:N0} GB.' -f ($e.TotalPhysicalMemory / 1GB)
+            "Gráfica: $(@(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join ' y ')."
+        }
+        'red' {
+            $c = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway })
+            if (-not $c) { 'No veo ninguna conexión a la red.' }
+            $c | ForEach-Object { "Conectado por $($_.InterfaceAlias). Dirección I P local: $(@($_.IPv4Address)[0].IPAddress)." }
         }
         default { 'Esa consulta todavía no sé hacerla.' }
     }
