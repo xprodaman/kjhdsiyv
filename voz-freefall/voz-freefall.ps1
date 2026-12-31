@@ -272,8 +272,13 @@ Este audio puede ser alguien activando un asistente de voz con la frase "oye, $(
 Responde solo con JSON: {"oido": "lo que se oye", "activar": true o false}.
 "activar" es true si una persona dice esa frase o algo que suena casi igual, aunque la pronuncie mal o con acento. Es false si es otra conversación, un vídeo, música, ruido o silencio.
 "@
-        $r = ConvertFrom-Gemini (Invoke-Gemini $Modelos[0] (New-Peticion $instruccion $sonido.ToArray()) $script:Clave 6)
-        if ($r.activar -isnot [bool]) { throw 'respuesta rara' }
+        $peticion = New-Peticion $instruccion $sonido.ToArray()
+        $r = $null
+        foreach ($modelo in @($Modelos | Select-Object -First 3)) {
+            try { $r = ConvertFrom-Gemini (Invoke-Gemini $modelo $peticion $script:Clave 5) } catch { continue }
+            if ($r.activar -is [bool]) { break }
+        }
+        if ($r.activar -isnot [bool]) { throw 'sin respuesta' }
         if (-not $r.activar) { Write-Host "  Falsa alarma: Gemini ha oído '$($r.oido)'." -ForegroundColor DarkGray }
         return $r.activar
     }
@@ -530,7 +535,7 @@ function Start-VozFreefall {
     Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "modo de prueba".'
 
     $script:Pitido = New-Tono 660, 990   # se prepara ya, para que no tarde al ir a usarlo
-    Invoke-Voz "Listo. Di oye $($Palabras[0])."
+    Invoke-Voz 'Listo, te escucho.'   # sin decir la palabra clave: el micrófono la oiría
     $conPalabra = $true
     while ($true) {
         Write-Host ''
