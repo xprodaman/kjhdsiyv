@@ -12,6 +12,9 @@ param(
     [switch]$Prueba,
     [switch]$Mudo,                   # sin respuestas habladas
     [string[]]$Modelos = @('gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-flash-latest'),
+    # Para entender la orden y decidir los pasos, los más listos. Los de arriba, más rápidos, confirman la palabra clave.
+    [string[]]$ModelosPlan = @('gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'),
+    [int]$MaxPasos = 5,
     [string]$Freefall = '',
     [int]$MaxSegundos = 20,
     [int]$EsperaSegundos = 12,
@@ -29,6 +32,8 @@ $ProgressPreference = 'SilentlyContinue'   # la barra de progreso ralentiza las 
 $Prohibidos = @('cmd', 'powershell', 'powershell_ise', 'pwsh', 'windowsterminal', 'wt', 'regedit', 'mmc', 'wscript', 'cscript', 'mshta', 'taskmgr')
 $Navegadores = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 $script:Preguntas = @()   # cuándo se le ha preguntado a Gemini por la palabra
+$script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
+$script:Programa = ''     # programa que se maneja ahora
 $script:Mide = $true   # pasa a $false si este PC no deja medir el volumen al grabar
 
 # Palabras corrientes que suenan parecido: si Windows oye una de estas, no es la palabra clave.
@@ -343,13 +348,10 @@ function Confirm-Envio {
 }
 
 function New-Peticion([string]$Instruccion, [byte[]]$Wav) {
+    $partes = @(@{ text = $Instruccion })
+    if ($Wav) { $partes += @{ inline_data = @{ mime_type = 'audio/wav'; data = [Convert]::ToBase64String($Wav) } } }
     $cuerpo = @{
-        contents = @(@{
-            parts = @(
-                @{ text = $Instruccion },
-                @{ inline_data = @{ mime_type = 'audio/wav'; data = [Convert]::ToBase64String($Wav) } }
-            )
-        })
+        contents         = @(@{ parts = $partes })
         generationConfig = @{ responseMimeType = 'application/json' }
     } | ConvertTo-Json -Depth 8
     return , [Text.Encoding]::UTF8.GetBytes($cuerpo)
@@ -366,26 +368,60 @@ function ConvertFrom-Gemini($Respuesta) {
     return ($json | ConvertFrom-Json)
 }
 
-# Gemini escucha la orden y devuelve un plan: qué ha entendido, qué programa hace falta y qué hacer en él.
+function Add-Historial([string]$Linea) { $script:Historial = @(@($script:Historial) + $Linea | Select-Object -Last 15) }
+
+# Nombres de los programas con ventana. No se envían los títulos, que pueden tener datos privados.
+function Get-Abiertos {
+    $n = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName -Unique)
+    if ($n) { $n -join ', ' } else { 'ninguno' }
+}
+
+# Gemini decide el siguiente paso. Con audio es una orden nueva; sin audio sigue con la que estaba en marcha.
 function Get-Plan([string]$Archivo, [string]$Clave, [string]$Actual) {
-    $abierto = if ($Actual) { "'$Actual'" } else { 'ninguno' }
+    $wav = $null
+    if ($Archivo) { $wav = [IO.File]::ReadAllBytes($Archivo) }
+    if ($wav) { $tarea = 'El audio es una orden nueva del usuario. Puede haber ruido o palabras mal pronunciadas: deduce lo que quiere decir (por ejemplo, "abre el trono" es "abre Chrome").' }
+    else { $tarea = 'No hay audio: sigue con la última orden del historial. Mira qué se ha hecho y qué ha fallado, y decide el siguiente paso. Si algo ha fallado, prueba de otra forma, no repitas lo mismo. Si ya está cumplida o no se puede, usa "fin".' }
+    if (-not $Actual) { $Actual = 'ninguno' }
+    $pasado = '(vacío)'
+    if ($script:Historial) { $pasado = $script:Historial -join "`n" }
     $instruccion = @"
-Eres el intérprete de un asistente de voz para Windows en español. El audio es una orden del usuario. Puede haber ruido o palabras mal pronunciadas: deduce lo que quiere decir (por ejemplo, "trono" o "crome" después de "abre" es Chrome).
-Programa que se maneja ahora: $abierto.
-Responde solo con un objeto JSON con estos campos:
-- "frase": lo que ha dicho el usuario.
-- "accion": "abrir" si hay que abrir o cambiar a otro programa; "orden" si se hace en el programa actual; "cerrar" si pide cerrar un programa entero o todas sus pestañas o ventanas (cerrar solo una pestaña o un documento es "orden"); "consulta" si pregunta por el estado de este PC y encaja con una de las consultas de abajo; "prueba" si pide el modo de prueba; "nada" si no hay voz, no se entiende o no es una orden para el ordenador (conversación, vídeo, música).
-- "nombres": con "abrir" o "cerrar", nombres del programa en el menú Inicio de Windows, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
-- "proceso": con "abrir" o "cerrar", nombre de su ejecutable sin .exe. Ejemplos: "notepad", "chrome", "mspaint".
-- "web": dirección https completa si basta con abrir una página conocida o una búsqueda; si no, "". Para páginas usa Chrome si el usuario no nombra otro navegador.
-- "orden": lo que queda por hacer dentro del programa una vez abierto, como instrucción clara y completa; "" si no queda nada. Con la acción "orden" nunca va vacío.
-- "consulta": con "consulta", una de estas: "sesiones" (sesiones de usuario activas), "programas" (programas abiertos), "disco" (espacio libre), "memoria" (uso de memoria y qué gasta más), "bateria", "encendido" (cuánto lleva encendido).
-No añadas acciones que el usuario no haya pedido.
+Eres un asistente que maneja un PC con Windows para un usuario que habla español. Piensa qué quiere conseguir, aunque lo diga de forma vaga, incompleta o incorrecta, y elige el paso más directo y seguro. Usa el historial para entender referencias como "ciérralo", "el otro" o "hazlo otra vez".
+$tarea
+
+Situación:
+- Fecha y hora: $(Get-Date -Format 'yyyy-MM-dd HH:mm')
+- Programa que se maneja ahora: $Actual
+- Programas con ventana abierta: $(Get-Abiertos)
+- Historial:
+$pasado
+
+Acciones posibles ("accion"):
+- "abrir": abre un programa o una web, o pasa a manejar un programa ya abierto. Puede llevar una "orden" para hacer dentro.
+- "orden": un agente que ve la ventana y usa ratón y teclado hace algo dentro del programa que se maneja ahora. No puede salir de ese programa ni usar atajos del sistema.
+- "cerrar": cierra un programa entero, con todas sus ventanas y pestañas. Una sola pestaña o documento se cierra con "orden".
+- "consulta": muestra un dato de este PC: "sesiones", "programas", "disco", "memoria", "bateria" o "encendido".
+- "responder": contesta hablando a una pregunta, sin tocar el PC. Úsala también para pedir una aclaración si la orden es ambigua y equivocarse sería grave.
+- "prueba": activa el modo de prueba, si lo pide.
+- "fin": la orden ya está cumplida o no se puede cumplir.
+- "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
+
+Responde solo con un objeto JSON con estos campos (los que no hagan falta, vacíos):
+- "frase": lo que ha dicho el usuario, bien escrito.
+- "accion": una de las anteriores.
+- "nombres": en "abrir" y "cerrar", nombres del programa en el menú Inicio, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
+- "proceso": en "abrir" y "cerrar", su ejecutable sin .exe. Si ya está abierto, el nombre exacto de la lista.
+- "web": en "abrir", dirección https completa. Prefiere ir directo a la página o a la búsqueda (por ejemplo https://www.youtube.com/results?search_query=...) antes que hacerlo a mano. Usa Chrome si el usuario no nombra otro navegador.
+- "orden": instrucción clara y completa para el agente, con todo lo que necesita saber. Obligatoria en "orden".
+- "consulta": cuál, en "consulta".
+- "mensaje": en "responder" y "fin", lo que se le dice al usuario, en una o dos frases.
+- "sigue": true si después de este paso harán falta más para cumplir lo que ha pedido; si no, false.
+No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
 "@
-    $bytes = New-Peticion $instruccion ([IO.File]::ReadAllBytes($Archivo))
+    $bytes = New-Peticion $instruccion $wav
 
     $ultimo = ''
-    $pendientes = $Modelos
+    $pendientes = $ModelosPlan
     foreach ($pausa in 0, 3, 8) {
         if ($pausa) {
             Write-Host "  Espero $pausa segundos y lo intento otra vez..."
@@ -414,7 +450,7 @@ No añadas acciones que el usuario no haya pedido.
                 if ($estado -in 429, 500, 503) { $ocupados += $modelo }
                 continue
             }
-            $script:Modelos = @($modelo) + @($Modelos | Where-Object { $_ -ne $modelo })   # la próxima vez, primero el que contesta
+            $script:ModelosPlan = @($modelo) + @($ModelosPlan | Where-Object { $_ -ne $modelo })   # la próxima vez, primero el que contesta
             try { return (ConvertFrom-Gemini $r) }
             catch { throw 'Gemini ha contestado algo que no entiendo. Prueba otra vez.' }
         }
@@ -454,6 +490,8 @@ function Open-Programa($Plan) {
     $proceso = [string]$Plan.proceso -replace '\.exe$', ''
     if ($proceso -notmatch '^[\w.+-]{1,60}$') { throw 'No he entendido qué programa abrir.' }
     if ($proceso -in $Prohibidos) { throw "Por seguridad, '$proceso' no se abre por voz." }
+    # Si ya está abierto y solo hay que hacer algo dentro, no se abre otra ventana.
+    if ($Plan.orden -and -not $Plan.web -and (Get-ConVentana $proceso)) { return $proceso }
     $destino = Find-Programa @($Plan.nombres) $proceso
     if (-not $destino) { throw "No encuentro '$(@($Plan.nombres)[0])' en tu PC." }
     $web = [string]$Plan.web
@@ -553,18 +591,100 @@ function Get-ArgumentosFreefall([string]$Frase, [string]$Programa) {
     return @('--text', $Frase, '--mode', 'dry-run')
 }
 
+# Deja el código de salida en $script:Codigo. No se captura su salida: Freefall necesita la consola
+# para pedir permisos y para que funcione Esc dos veces.
 function Send-Frase([string]$Exe, [string]$Frase, [string]$Programa) {
     $lista = Get-ArgumentosFreefall $Frase $Programa
     & $Exe @lista
-    if ($LASTEXITCODE -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $LASTEXITCODE). Mira el texto de arriba." -ForegroundColor Yellow; Invoke-Voz 'Freefall no ha podido terminar.' }
-    elseif ($script:Prueba) { Invoke-Voz 'Prueba terminada. No he tocado nada.' }
-    else { Invoke-Voz 'Hecho.' }
+    $script:Codigo = $LASTEXITCODE
+    if ($script:Codigo -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $($script:Codigo)). Mira el texto de arriba." -ForegroundColor Yellow }
+}
+
+# Hace un paso del plan, lo apunta en el historial y deja en $script:Resultado 'seguir', 'fallo' o 'parar'.
+function Invoke-Paso($Plan, [string]$Exe) {
+    $script:Resultado = 'parar'
+    $accion = [string]$Plan.accion
+    $nombre = [string]@($Plan.nombres)[0]
+    $orden = Format-Frase ([string]$Plan.orden)
+
+    if ($accion -in 'responder', 'fin') {
+        Add-Historial "Asistente: $($Plan.mensaje)"
+        Write-Aviso ([string]$Plan.mensaje) 'Green'
+        return
+    }
+    if ($accion -eq 'consulta') {
+        $lineas = @(Get-Consulta $Plan.consulta)
+        $lineas | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+        Invoke-Voz (@($lineas | Where-Object { $_ -notlike '  -*' }) -join ' ')   # las listas largas, solo escritas
+        Add-Historial "Hecho: consulta '$($Plan.consulta)' enseñada al usuario."
+        $script:Resultado = 'seguir'
+        return
+    }
+    if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
+    if ($accion -notin 'abrir', 'cerrar', 'orden') { Write-Aviso 'No he oído ninguna orden.'; return }
+
+    $que = switch ($accion) {
+        'abrir' { if ($orden) { "Abro ${nombre}: $orden" } else { "Abro $nombre" } }
+        'cerrar' { "Cierro $nombre" }
+        'orden' { "En $($script:Programa): $orden" }
+    }
+    Write-Host "  $que $($Plan.web)" -ForegroundColor Cyan
+    try {
+        if ($accion -eq 'orden' -and -not $orden) { throw 'Falta la instrucción para el agente.' }
+        if ($accion -eq 'orden' -and -not $script:Programa -and -not $script:Prueba) { throw 'No se está manejando ningún programa; hay que abrirlo primero.' }
+        Invoke-Voz $que
+        if (-not (Confirm-Envio)) { Add-Historial "El usuario ha cancelado: $que"; return }
+        if ($script:Prueba) {
+            if ($orden) { Send-Frase $Exe $orden '' }
+            Write-Aviso 'Prueba terminada. No he tocado nada.'
+            return
+        }
+        if ($accion -eq 'cerrar') {
+            if ((Close-Programa $Plan) -eq $script:Programa) { $script:Programa = '' }
+        }
+        else {
+            if ($accion -eq 'abrir') { $script:Programa = Open-Programa $Plan }
+            if ($orden) {
+                Show-Programa $script:Programa
+                Send-Frase $Exe $orden $script:Programa
+                if ($script:Codigo -ne 0) { throw 'El agente no ha podido terminar dentro del programa.' }
+            }
+        }
+        Add-Historial "Hecho: $que"
+        $script:Resultado = 'seguir'
+    }
+    catch {
+        Add-Historial "Fallo: $que. Motivo: $($_.Exception.Message)"
+        Write-Host "  $($_.Exception.Message)" -ForegroundColor Yellow
+        $script:Resultado = 'fallo'
+    }
+}
+
+# Cumple una orden hablada: da los pasos que hagan falta y, si uno falla, busca otra forma.
+function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
+    $plan = Get-Plan $Wav $Clave $script:Programa
+    if ($plan.accion -ne 'nada') {
+        $frase = Format-Frase ([string]$plan.frase)
+        Write-Host "He entendido: $frase" -ForegroundColor Cyan
+        Add-Historial "Usuario: $frase"
+    }
+    for ($paso = 1; ; $paso++) {
+        Invoke-Paso $plan $Exe
+        if ($script:Resultado -eq 'parar') { return }
+        if ($script:Resultado -eq 'seguir' -and $plan.sigue -ne $true) {
+            if ($plan.accion -ne 'consulta') { Invoke-Voz 'Hecho.' }
+            return
+        }
+        if ($paso -ge $MaxPasos) { Write-Aviso 'Lo he intentado varias veces y no he podido terminar.' 'Yellow'; return }
+        if ($script:Resultado -eq 'fallo') { Write-Aviso 'No ha salido. Busco otra forma.' 'Yellow' }
+        $plan = Get-Plan '' $Clave $script:Programa
+    }
 }
 
 function Start-VozFreefall {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $exe = Find-Freefall $Freefall
-    $programa = $App.Trim() -replace '\.exe$', ''
+    $script:Programa = $App.Trim() -replace '\.exe$', ''
     Write-Host '=== Voz para Freefall ===' -ForegroundColor Cyan
     $clave = Get-ClaveGemini
     $script:Clave = $clave
@@ -585,45 +705,7 @@ function Start-VozFreefall {
         try {
             Save-Voz $wav
             Write-Host 'Entendiendo...'
-            $plan = Get-Plan $wav $clave $programa
-            $frase = Format-Frase ([string]$plan.frase)
-            $orden = Format-Frase ([string]$plan.orden)
-            if ($plan.accion -notin 'abrir', 'cerrar', 'orden', 'consulta', 'prueba') { Write-Aviso 'No he oído ninguna orden.'; continue }
-            Write-Host "He entendido: $frase" -ForegroundColor Cyan
-            if ($plan.accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; continue }
-
-            if ($plan.accion -eq 'consulta') {
-                $lineas = @(Get-Consulta $plan.consulta)
-                $lineas | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
-                Invoke-Voz (@($lineas | Where-Object { $_ -notlike '  -*' }) -join ' ')   # las listas largas, solo escritas
-                continue
-            }
-
-            if ($plan.accion -eq 'cerrar') {
-                $nombre = [string]@($plan.nombres)[0]
-                Write-Host "  Cerrar: $nombre" -ForegroundColor Cyan
-                Invoke-Voz "Cierro $nombre."
-                if (-not (Confirm-Envio)) { continue }
-                if ($script:Prueba) { Write-Aviso 'Modo de prueba: no lo he cerrado.'; continue }
-                if ((Close-Programa $plan) -eq $programa) { $programa = '' }
-                Invoke-Voz 'Hecho.'
-                continue
-            }
-
-            $abrir = $plan.accion -eq 'abrir'
-            if ($abrir) { Write-Host "  Abrir: $(@($plan.nombres)[0]) $($plan.web)" -ForegroundColor Cyan }
-            if ($orden) { Write-Host "  Hacer: $orden" -ForegroundColor Cyan }
-            if (-not $abrir -and -not $orden) { Write-Aviso 'No sé qué tengo que hacer. Dilo de otra forma.'; continue }
-            if (-not $abrir -and -not $programa -and -not $script:Prueba) { Write-Aviso 'Dime también en qué programa. Ejemplo: "abre el Bloc de notas y escribe hola".'; continue }
-            $dicho = @()
-            if ($abrir) { $dicho += "Abro $(@($plan.nombres)[0])." }
-            if ($orden) { $dicho += "Voy a hacer esto: $orden." }
-            Invoke-Voz ($dicho -join ' ')
-            if (-not (Confirm-Envio)) { continue }
-
-            if ($script:Prueba) { Send-Frase $exe $frase ''; continue }
-            if ($abrir) { $programa = Open-Programa $plan }
-            if ($orden) { Show-Programa $programa; Send-Frase $exe $orden $programa }
+            Invoke-Orden $wav $clave $exe
         }
         catch { Write-Aviso $_.Exception.Message 'Red' }
         finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
