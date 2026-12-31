@@ -374,9 +374,9 @@ Eres el intérprete de un asistente de voz para Windows en español. El audio es
 Programa que se maneja ahora: $abierto.
 Responde solo con un objeto JSON con estos campos:
 - "frase": lo que ha dicho el usuario.
-- "accion": "abrir" si hay que abrir o cambiar a otro programa; "orden" si se hace en el programa actual; "consulta" si pregunta por el estado de este PC y encaja con una de las consultas de abajo; "prueba" si pide el modo de prueba; "nada" si no hay voz, no se entiende o no es una orden para el ordenador (conversación, vídeo, música).
-- "nombres": con "abrir", nombres del programa en el menú Inicio de Windows, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
-- "proceso": con "abrir", nombre de su ejecutable sin .exe. Ejemplos: "notepad", "chrome", "mspaint".
+- "accion": "abrir" si hay que abrir o cambiar a otro programa; "orden" si se hace en el programa actual; "cerrar" si pide cerrar un programa entero o todas sus pestañas o ventanas (cerrar solo una pestaña o un documento es "orden"); "consulta" si pregunta por el estado de este PC y encaja con una de las consultas de abajo; "prueba" si pide el modo de prueba; "nada" si no hay voz, no se entiende o no es una orden para el ordenador (conversación, vídeo, música).
+- "nombres": con "abrir" o "cerrar", nombres del programa en el menú Inicio de Windows, en español y en inglés, el más probable primero. Ejemplo: ["Bloc de notas", "Notepad"].
+- "proceso": con "abrir" o "cerrar", nombre de su ejecutable sin .exe. Ejemplos: "notepad", "chrome", "mspaint".
 - "web": dirección https completa si basta con abrir una página conocida o una búsqueda; si no, "". Para páginas usa Chrome si el usuario no nombra otro navegador.
 - "orden": lo que queda por hacer dentro del programa una vez abierto, como instrucción clara y completa; "" si no queda nada. Con la acción "orden" nunca va vacío.
 - "consulta": con "consulta", una de estas: "sesiones" (sesiones de usuario activas), "programas" (programas abiertos), "disco" (espacio libre), "memoria" (uso de memoria y qué gasta más), "bateria", "encendido" (cuánto lleva encendido).
@@ -465,10 +465,47 @@ function Open-Programa($Plan) {
     else { Start-Process $destino }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     while ($reloj.Elapsed.TotalSeconds -lt 10) {
-        if (Get-Process -Name $proceso -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }) { break }
+        if (Get-ConVentana $proceso) { break }
         Start-Sleep -Milliseconds 300
     }
     return $proceso
+}
+
+function Get-ConVentana([string]$Proceso) {
+    Get-Process -Name $Proceso -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+}
+
+# Freefall solo puede manejar ventanas visibles: si el programa está minimizado, lo saca.
+function Show-Programa([string]$Proceso) {
+    if (-not ('VozFreefall.Ventana' -as [type])) {
+        Add-Type -Namespace VozFreefall -Name Ventana -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr ventana);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr ventana, int orden);
+'@
+    }
+    foreach ($p in @(Get-ConVentana $Proceso)) {
+        if ([VozFreefall.Ventana]::IsIconic($p.MainWindowHandle)) {
+            [void][VozFreefall.Ventana]::ShowWindowAsync($p.MainWindowHandle, 9)   # 9 = restaurar
+            Start-Sleep -Milliseconds 700
+        }
+    }
+}
+
+# Cierra el programa como si se pulsara la X: si hay algo sin guardar, el programa pregunta.
+function Close-Programa($Plan) {
+    $proceso = [string]$Plan.proceso -replace '\.exe$', ''
+    $nombre = [string]@($Plan.nombres)[0]
+    if ($proceso -notmatch '^[\w.+-]{1,60}$') { throw 'No he entendido qué programa cerrar.' }
+    if ($proceso -in $Prohibidos -or $proceso -in 'explorer', 'conhost') { throw "'$proceso' no se cierra por voz." }
+    if (-not (Get-ConVentana $proceso)) { throw "$nombre no está abierto." }
+    foreach ($vez in 1..10) {   # un navegador puede tener varias ventanas
+        $abiertos = @(Get-ConVentana $proceso)
+        if (-not $abiertos) { return $proceso }
+        foreach ($p in $abiertos) { [void]$p.CloseMainWindow() }
+        Start-Sleep -Milliseconds 700
+    }
+    Show-Programa $proceso
+    throw "$nombre sigue abierto. Puede que te esté preguntando algo, míralo."
 }
 
 # Consultas de solo lectura sobre este PC. Gemini solo elige el nombre; lo que se ejecuta está fijado aquí.
@@ -551,7 +588,7 @@ function Start-VozFreefall {
             $plan = Get-Plan $wav $clave $programa
             $frase = Format-Frase ([string]$plan.frase)
             $orden = Format-Frase ([string]$plan.orden)
-            if ($plan.accion -notin 'abrir', 'orden', 'consulta', 'prueba') { Write-Aviso 'No he oído ninguna orden.'; continue }
+            if ($plan.accion -notin 'abrir', 'cerrar', 'orden', 'consulta', 'prueba') { Write-Aviso 'No he oído ninguna orden.'; continue }
             Write-Host "He entendido: $frase" -ForegroundColor Cyan
             if ($plan.accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; continue }
 
@@ -559,6 +596,17 @@ function Start-VozFreefall {
                 $lineas = @(Get-Consulta $plan.consulta)
                 $lineas | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
                 Invoke-Voz (@($lineas | Where-Object { $_ -notlike '  -*' }) -join ' ')   # las listas largas, solo escritas
+                continue
+            }
+
+            if ($plan.accion -eq 'cerrar') {
+                $nombre = [string]@($plan.nombres)[0]
+                Write-Host "  Cerrar: $nombre" -ForegroundColor Cyan
+                Invoke-Voz "Cierro $nombre."
+                if (-not (Confirm-Envio)) { continue }
+                if ($script:Prueba) { Write-Aviso 'Modo de prueba: no lo he cerrado.'; continue }
+                if ((Close-Programa $plan) -eq $programa) { $programa = '' }
+                Invoke-Voz 'Hecho.'
                 continue
             }
 
@@ -575,7 +623,7 @@ function Start-VozFreefall {
 
             if ($script:Prueba) { Send-Frase $exe $frase ''; continue }
             if ($abrir) { $programa = Open-Programa $plan }
-            if ($orden) { Send-Frase $exe $orden $programa }
+            if ($orden) { Show-Programa $programa; Send-Frase $exe $orden $programa }
         }
         catch { Write-Aviso $_.Exception.Message 'Red' }
         finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
