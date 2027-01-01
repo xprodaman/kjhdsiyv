@@ -22,6 +22,7 @@ param(
     [string[]]$ModelosOllama = @('gemma4:e4b', 'gemma4:e2b'),
     [string]$DireccionOllama = 'http://127.0.0.1:11434',
     [int]$EsperaOllama = 180,        # la primera vez tiene que cargar el modelo
+    [int]$SegundosAtento = 300,      # tras una orden, cuánto sigue escuchando sin la palabra clave (0 = nada)
     [int]$MaxPasos = 5,
     [int]$MaxPasosLargo = 25,        # en los trabajos largos
     [int]$EsperaLarga = 60,          # segundos que espera un trabajo largo si Gemini no contesta
@@ -47,6 +48,8 @@ $script:Descanso = @{}   # hasta cuándo no se usa cada modelo que ha llegado a 
 $script:Historial = @()   # lo último que se ha pedido y hecho, para entender "ciérralo" o "el otro"
 $script:VozOida = $false  # si en la última grabación se distinguía una voz
 $script:Cerebro = 'auto'
+$script:Atento = $false   # escuchando sin palabra clave, después de una orden
+$script:Escucha = 'voz'   # cómo acabó la última grabación: voz, silencio o tecla
 $script:Tarea = ''        # el trabajo largo que se está haciendo, si hay uno
 $script:Paso = 1
 $script:Programa = ''     # programa que se maneja ahora
@@ -403,17 +406,25 @@ function Write-Wav([string]$Archivo, [byte[]]$Datos, [int]$Desde, [int]$Largo) {
 }
 
 # Graba hasta que se deja de hablar, se pulsa Intro o se acaba el tiempo.
-function Save-VozViva($Grabador, [string]$Archivo, [int]$Segundos) {
+# Con $Espera, aguarda en silencio hasta esos segundos a que alguien hable, guardando solo los últimos cinco.
+function Save-VozViva($Grabador, [string]$Archivo, [int]$Segundos, [double]$Espera = 0, [switch]$SinPitido) {
     $pausa = if ($Segundos -ge 30) { 3.5 } elseif ($Segundos -le 6) { 1.5 } else { 2 }   # un trabajo largo se piensa más
-    $todo = New-Object IO.MemoryStream
+    $trozos = New-Object 'Collections.Generic.List[byte[]]'
     $volumenes = New-Object 'Collections.Generic.List[double]'
+    $hablando = $Espera -le 0
     try {
-        Invoke-Pitido
-        Start-Sleep -Milliseconds 100
-        while ($null -ne $Grabador.Leer()) { }   # tirar el pitido
-        Write-Host "ESCUCHANDO... di la orden. Al callarte se envía sola (máximo $Segundos segundos)." -ForegroundColor Red
+        if (-not $SinPitido) {
+            Invoke-Pitido
+            Start-Sleep -Milliseconds 100
+            while ($null -ne $Grabador.Leer()) { }   # tirar el pitido
+            if ($hablando) { Write-Host "ESCUCHANDO... di la orden. Al callarte se envía sola (máximo $Segundos segundos)." -ForegroundColor Red }
+        }
         $reloj = [Diagnostics.Stopwatch]::StartNew()
-        while ((Read-Tecla) -ne 'Enter') {
+        $total = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $tecla = Read-Tecla
+            if ($tecla -eq 'Enter') { break }
+            if ($Espera -gt 0 -and $tecla -in 'N', 'S', 'Escape') { $script:Escucha = 'tecla'; break }
             $trozo = $Grabador.Leer()
             if ($null -eq $trozo) {
                 if ($reloj.Elapsed.TotalSeconds -gt 3) { $script:UsaGrabador = $false; throw 'El micrófono ha dejado de responder. Prueba otra vez.' }
@@ -421,12 +432,25 @@ function Save-VozViva($Grabador, [string]$Archivo, [int]$Segundos) {
                 continue
             }
             $reloj.Restart()
-            $todo.Write($trozo, 0, $trozo.Length)
+            $trozos.Add($trozo)
             $volumenes.Add([VozFreefall.Grabador]::Volumen($trozo))
+            if (-not $hablando) {
+                if ($volumenes.Count -ge 5) {
+                    $limite = Get-LimiteVoz $volumenes
+                    $hablando = @($volumenes | Where-Object { $_ -gt $limite }).Count -ge 3
+                }
+                if (-not $hablando) {
+                    if ($volumenes.Count -gt 50) { $volumenes.RemoveAt(0); $trozos.RemoveAt(0) }
+                    if ($total.Elapsed.TotalSeconds -ge $Espera) { $script:Escucha = 'silencio'; break }
+                    continue
+                }
+            }
             if ($volumenes.Count -ge 10 * $Segundos -or (Test-Callado $volumenes $pausa)) { break }
         }
     }
     finally { $Grabador.Cerrar() }
+    $todo = New-Object IO.MemoryStream
+    foreach ($t in $trozos) { $todo.Write($t, 0, $t.Length) }
     Write-Wav $Archivo $todo.ToArray() 0 ([int]$todo.Length)
 }
 
@@ -460,6 +484,7 @@ function Compress-Voz([string]$Archivo, [double]$Desde) {
         $vol[$t] = [Math]::Sqrt($suma / 400)
     }
     $orden = @($vol[$inicio..($trozos - 1)] | Sort-Object)
+    if ($orden[-1] -lt 60 -and $script:Atento) { return }
     if ($orden[-1] -lt 60) { throw 'El micrófono casi no ha captado sonido. Comprueba que no esté silenciado y que Windows use el micrófono correcto.' }
     $limite = Get-LimiteVoz $orden
     $con = @($inicio..($trozos - 1) | Where-Object { $vol[$_] -gt $limite })
@@ -472,15 +497,19 @@ function Compress-Voz([string]$Archivo, [double]$Desde) {
     Write-Wav $Archivo $b ($datos + $a) ($z - $a)
 }
 
-function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
+function Save-Voz([string]$Archivo, [int]$Segundos = 15, [double]$Espera = 0, [switch]$SinPitido) {
+    $script:Escucha = 'voz'
     if ($Segundos -gt $MaxSegundos) { $MaxSegundos = $Segundos }   # solo mientras dura esta grabación
     if ($script:UsaGrabador) {
         $grabador = $null
         try { $grabador = Open-Grabador }
         catch { $script:UsaGrabador = $false; Write-Host "  Aquí no puedo saber cuándo te callas: $($_.Exception.Message)" -ForegroundColor Yellow }
         if ($grabador) {
-            Save-VozViva $grabador $Archivo $Segundos
-            Compress-Voz $Archivo 0
+            Save-VozViva $grabador $Archivo $Segundos $Espera -SinPitido:$SinPitido
+            if ($script:Escucha -eq 'voz') {
+                Compress-Voz $Archivo 0
+                if ($Espera -gt 0 -and -not $script:VozOida) { $script:Escucha = 'silencio' }
+            }
             return
         }
     }
@@ -489,7 +518,7 @@ function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
         [void](Invoke-Mci 'set vozff bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2')
         $mide = Start-Grabacion
         $desde = [Diagnostics.Stopwatch]::StartNew()
-        Invoke-Pitido
+        if (-not $SinPitido) { Invoke-Pitido }
         $pitido = $desde.Elapsed.TotalSeconds
         if ($mide) { Write-Host 'ESCUCHANDO... di la orden. Al callarte se envía sola (o pulsa Intro).' -ForegroundColor Red }
         else { Write-Host "ESCUCHANDO $Segundos segundos... di la orden (o pulsa Intro al terminar)." -ForegroundColor Red }
@@ -517,6 +546,7 @@ function Save-Voz([string]$Archivo, [int]$Segundos = 15) {
         throw 'El micrófono no ha grabado nada. Cierra otros programas que lo usen (llamadas, grabadoras) y prueba otra vez.'
     }
     Compress-Voz $Archivo $pitido
+    if ($Espera -gt 0 -and -not $script:VozOida) { $script:Escucha = 'silencio' }
 }
 
 # Reconocedor de voz de Windows, en este PC y solo para la palabra clave. Nada si no está instalado.
@@ -699,6 +729,8 @@ function Get-Instruccion([string]$tarea, [string]$Actual) {
     if (-not $Actual) { $Actual = 'ninguno' }
     $pasado = '(vacío)'
     if ($script:Historial) { $pasado = $script:Historial -join "`n" }
+    $atento = ''
+    if ($script:Atento) { $atento = 'El micrófono sigue abierto después de la última orden, así que puede oírse un vídeo, música u otra conversación. Actúa solo si es claramente una orden para ti; si dudas, usa "nada". Frases cortas como "ese", "el segundo", "más abajo" o "busca..." continúan la última orden en el programa que se maneja ahora.' + "`n" }
     $largo = ''
     if ($script:Tarea) {
         $largo = @"
@@ -727,6 +759,7 @@ Acciones posibles ("accion"):
 - "voz": cambia la voz con la que habla el asistente o su velocidad.
 - "largo": el usuario quiere encargar un trabajo largo pero todavía no ha dicho cuál. Se le pedirá que lo explique. Si ya lo ha explicado, empieza con la acción que toque y pon "largo" en true.
 - "modelo": cambia la inteligencia artificial que entiende las órdenes, si lo pide.
+- "parar": el usuario dice que pares, que ya está, que no quiere nada más o que dejes de escuchar. Parar o pausar un vídeo o música no es esto, es "sistema" con "pausa".
 - "fin": la orden ya está cumplida o no se puede cumplir.
 - "nada": no hay voz, o no es una orden para el ordenador (conversación, vídeo, música).
 
@@ -749,7 +782,7 @@ Responde solo con un objeto JSON con estos campos (solo los que hagan falta; los
 No hagas nada que el usuario no haya pedido. No envíes mensajes, compres, borres ni cambies contraseñas o ajustes de seguridad salvo que lo pida claramente.
 
 $tarea
-$largo
+$atento$largo
 Situación:
 - Fecha y hora: $(Get-Date -Format 'yyyy-MM-dd HH:mm')
 - Programa que se maneja ahora: $Actual
@@ -1240,6 +1273,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
         return
     }
     if ($accion -eq 'prueba') { $script:Prueba = $true; Show-Modo; Invoke-Voz 'Modo de prueba.'; return }
+    if ($accion -eq 'parar') { Write-Aviso 'Vale, descanso. Llámame cuando quieras.' 'Green'; $script:Resultado = 'descansar'; return }
     if ($accion -eq 'modelo') { Edit-Cerebro ([string]$Plan.modelo).ToLowerInvariant(); return }
     if ($accion -eq 'voz') { Edit-Voz ([string]$Plan.voz); return }
     if ($accion -eq 'palabra') { Edit-Palabra ([string]$Plan.palabra); return }
@@ -1253,7 +1287,7 @@ function Invoke-Paso($Plan, [string]$Exe) {
         $gestos = @(Get-Gestos $Plan.raton)
         if (-not $gestos) { Write-Aviso 'No he entendido qué hacer con el ratón.' 'Yellow'; return }
     }
-    if ($accion -notin 'abrir', 'cerrar', 'orden', 'sistema', 'raton') { Write-Aviso 'No he oído ninguna orden.'; return }
+    if ($accion -notin 'abrir', 'cerrar', 'orden', 'sistema', 'raton') { Write-Aviso 'No he oído ninguna orden.'; $script:Resultado = 'nada'; return }
 
     $que = switch ($accion) {
         'abrir' { if ($orden) { "Abro ${nombre}: $orden" } else { "Abro $nombre" } }
@@ -1335,10 +1369,11 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
     $explicado = $false
     try {
         $plan = Get-Plan $Wav $Clave $script:Programa
-        if ($plan.accion -eq 'nada' -and $script:VozOida -and $script:Cerebro -ne 'ollama') {
+        if ($plan.accion -eq 'nada' -and $script:VozOida -and $script:Cerebro -ne 'ollama' -and -not $script:Atento) {
             Write-Host '  Se oye una voz, pero no la ha entendido. Pregunto a un modelo más listo.'
             $plan = Get-Plan $Wav $Clave $script:Programa -Listo
         }
+        if ($plan.accion -eq 'nada' -and $script:Atento) { Write-Host '  No era para mí.' -ForegroundColor DarkGray; $script:Resultado = 'nada'; return }
         if ($plan.accion -eq 'largo') {
             Write-Aviso 'Cuéntame el trabajo después del pitido. Tienes 30 segundos.' 'Cyan'
             Save-Voz $Wav 30
@@ -1362,7 +1397,7 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
         while ($true) {
             if ($script:Tarea) { Write-Host "--- Paso $($script:Paso) de $tope ---" -ForegroundColor Cyan }
             Invoke-Paso $plan $Exe
-            if ($script:Resultado -eq 'parar') { return }
+            if ($script:Resultado -in 'parar', 'nada', 'descansar') { return }
             if (Test-Parada) { Stop-Orden; return }
             $fallo = $script:Resultado -eq 'fallo'
             # Un trabajo largo solo acaba cuando Gemini, tras repasar lo hecho, dice "fin".
@@ -1384,6 +1419,53 @@ function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
         }
     }
     finally { $script:Tarea = '' }
+}
+
+# Escucha y cumple una orden, y sigue atento a las siguientes sin la palabra clave
+# hasta que se dice "para", se pulsa Esc, pasan $SegundosAtento segundos o solo se oye ruido.
+function Invoke-Conversacion([string]$Clave, [string]$Exe) {
+    $script:Atento = $false
+    $nadas = 0
+    $pitido = $true
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
+        try {
+            if (-not $script:Atento) { Save-Voz $wav }
+            else {
+                if ($pitido) { Write-Host "`nTe sigo escuchando. Di otra orden, o 'para' para que descanse (o pulsa Esc)." -ForegroundColor Red }
+                $resto = $SegundosAtento - $reloj.Elapsed.TotalSeconds
+                Save-Voz $wav -Espera ([Math]::Max(1, $resto)) -SinPitido:(-not $pitido)
+                $pitido = $false
+                if (Test-Bloqueado) { break }
+                if ($script:Escucha -eq 'tecla') { Write-Aviso 'Vale, descanso.'; break }
+                if ($script:Escucha -eq 'silencio') {
+                    if ($reloj.Elapsed.TotalSeconds -ge $SegundosAtento) { Write-Host 'Nadie ha dicho nada: descanso.'; break }
+                    continue
+                }
+            }
+            Write-Host 'Entendiendo...'
+            $seguia = $script:Atento
+            $script:Resultado = ''
+            Invoke-Orden $wav $Clave $Exe
+            if ($script:Resultado -eq 'descansar') { break }
+            if ($script:Resultado -eq 'nada') {
+                # Puede ser un vídeo o una conversación: no gastar peticiones sin parar.
+                if (-not $seguia -or ++$nadas -ge 3) {
+                    if ($seguia) { Write-Aviso 'Solo oigo ruido, así que descanso.' }
+                    break
+                }
+                continue
+            }
+            $nadas = 0
+            $pitido = $true
+            $reloj.Restart()
+            $script:Atento = $SegundosAtento -gt 0
+        }
+        catch { Write-Aviso $_.Exception.Message 'Red'; break }
+        finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
+    } while ($script:Atento)
+    $script:Atento = $false
 }
 
 function Start-VozFreefall {
@@ -1421,14 +1503,7 @@ function Start-VozFreefall {
         else { Write-Host 'Pulsa Intro para hablar (S = salir).' }
         if ((Wait-Activacion $oido) -eq 'salir') { return }
         if (Test-Bloqueado) { continue }
-        $wav = Join-Path ([IO.Path]::GetTempPath()) ("vozff-" + [guid]::NewGuid().ToString('N') + '.wav')
-        try {
-            Save-Voz $wav
-            Write-Host 'Entendiendo...'
-            Invoke-Orden $wav $clave $exe
-        }
-        catch { Write-Aviso $_.Exception.Message 'Red' }
-        finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav -Force } }
+        Invoke-Conversacion $clave $exe
     }
 }
 
