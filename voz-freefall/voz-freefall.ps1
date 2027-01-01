@@ -27,6 +27,7 @@ param(
     [int]$MaxPasosLargo = 25,        # en los trabajos largos
     [int]$EsperaLarga = 60,          # segundos que espera un trabajo largo si Gemini no contesta
     [string]$Freefall = '',
+    [string]$ModeloFreefall = 'gemini:gemini-3.1-flash-lite',   # si no hay otro elegido en FREEFALL_PROVIDER
     [int]$MaxSegundos = 20,
     [int]$EsperaSegundos = 12,
     [string[]]$Palabras = @('carata', 'karata', 'karate'),
@@ -88,6 +89,18 @@ function Get-ClaveGuardada([string]$Nombre) {
     }
 }
 function Save-Clave([string]$Clave) { [Environment]::SetEnvironmentVariable('GEMINI_API_KEY', $Clave, 'User') }
+
+# Qué modelo usa Freefall. Vale lo que el usuario tenga guardado; si no ha elegido nada, Gemini, con la misma clave.
+function Set-ProveedorFreefall {
+    $elegido = "$([Environment]::GetEnvironmentVariable('FREEFALL_PROVIDER', 'User'))".Trim()
+    if (-not $elegido) { $elegido = Get-ClaveGuardada 'FREEFALL_PROVIDER' }
+    if (-not $elegido) {
+        if ($env:USERPROFILE -and (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.config\freefall\config.toml'))) { Write-Host 'Freefall usa el modelo de su archivo config.toml.'; return }
+        $elegido = $ModeloFreefall
+    }
+    $env:FREEFALL_PROVIDER = $elegido   # solo para este programa y los que abra
+    Write-Host "Freefall usa: $elegido"
+}
 
 function Get-ClaveGemini {
     foreach ($nombre in @('GEMINI_API_KEY', 'GOOGLE_API_KEY')) {
@@ -1484,6 +1497,7 @@ function Start-VozFreefall {
     Write-Host '=== Voz para Freefall ===' -ForegroundColor Cyan
     $clave = Get-ClaveGemini
     $script:Clave = $clave
+    Set-ProveedorFreefall
     Show-Modo
     Write-Host 'Pide lo que quieras. Ejemplo: "abre YouTube", "abre el Bloc de notas y escribe hola", "quiero cambiar la palabra secreta", "quiero un trabajo largo".'
 
