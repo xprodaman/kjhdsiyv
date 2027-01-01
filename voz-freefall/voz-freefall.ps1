@@ -1088,8 +1088,11 @@ function Get-ArgumentosFreefall([string]$Frase, [string]$Programa) {
 # para pedir permisos y para que funcione Esc dos veces.
 function Send-Frase([string]$Exe, [string]$Frase, [string]$Programa) {
     $lista = Get-ArgumentosFreefall $Frase $Programa
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
     & $Exe @lista
     $script:Codigo = $LASTEXITCODE
+    # Si falla dos veces nada más empezar, no es la orden: suele faltarle la clave o el modelo.
+    if ($script:Codigo -ne 0 -and $reloj.Elapsed.TotalSeconds -lt 15) { $script:NoArranca++ } else { $script:NoArranca = 0 }
     if ($script:Codigo -ne 0) { Write-Host "Freefall ha terminado con un aviso (código $($script:Codigo)). Mira el texto de arriba." -ForegroundColor Yellow }
 }
 
@@ -1319,6 +1322,11 @@ function Invoke-Paso($Plan, [string]$Exe) {
             if ($orden) {
                 Show-Programa $script:Programa
                 Send-Frase $Exe $orden $script:Programa
+                if ($script:NoArranca -ge 2) {
+                    Add-Historial 'Fallo: Freefall no arranca bien; el usuario tiene que revisar su configuración.'
+                    Write-Aviso 'Freefall se para nada más empezar. Mira el texto de arriba: puede que le falte la clave o el modelo.' 'Yellow'
+                    return
+                }
                 if ($script:Codigo -ne 0) { throw 'El agente no ha podido terminar dentro del programa.' }
             }
         }
@@ -1366,6 +1374,7 @@ function Get-Siguiente([string]$Clave, [bool]$Fallo) {
 function Invoke-Orden([string]$Wav, [string]$Clave, [string]$Exe) {
     $script:Tarea = ''
     $script:Paso = 1
+    $script:NoArranca = 0
     $explicado = $false
     try {
         $plan = Get-Plan $Wav $Clave $script:Programa
