@@ -77,15 +77,33 @@ function Find-Freefall([string]$Ruta) {
     throw 'No encuentro freefall-windows.exe. Cierra esta ventana, abre otra y prueba de nuevo, o usa -Freefall "ruta\freefall-windows.exe".'
 }
 
+# Lugar donde Windows guarda las variables del usuario (aparte, para poder probarlo).
+function Get-ClaveGuardada([string]$Nombre) {
+    foreach ($sitio in 'Process', 'User', 'Machine') {
+        $valor = "$([Environment]::GetEnvironmentVariable($Nombre, $sitio))".Trim()
+        if ($valor) { return $valor }
+    }
+}
+function Save-Clave([string]$Clave) { [Environment]::SetEnvironmentVariable('GEMINI_API_KEY', $Clave, 'User') }
+
 function Get-ClaveGemini {
     foreach ($nombre in @('GEMINI_API_KEY', 'GOOGLE_API_KEY')) {
-        $valor = [Environment]::GetEnvironmentVariable($nombre)
-        if ($valor) { return $valor.Trim() }
+        # Windows a veces no pasa la variable a los programas hasta reiniciar: se lee también de donde está guardada.
+        $valor = Get-ClaveGuardada $nombre
+        if ($valor) {
+            [Environment]::SetEnvironmentVariable($nombre, $valor, 'Process')   # para que Freefall también la tenga
+            return $valor
+        }
     }
-    Write-Host 'Pega tu clave de Gemini y pulsa Intro. No se ve al escribir y no se guarda.'
+    Write-Host 'Pega tu clave de Gemini y pulsa Intro. No se ve al escribir.'
     $segura = Read-Host 'Clave' -AsSecureString
     $clave = (New-Object System.Net.NetworkCredential('', $segura)).Password.Trim()
-    if (-not $clave) { throw 'No has puesto ninguna clave.' }
+    if (-not $clave) { throw 'Sin clave de Gemini no puedo entender lo que dices.' }
+    $env:GEMINI_API_KEY = $clave
+    if ((Read-Host '¿La guardo en este usuario de Windows para no pedirla más? (S/N)') -match '^\s*s') {
+        try { Save-Clave $clave; Write-Host 'Guardada.' -ForegroundColor Green }
+        catch { Write-Host "No he podido guardarla: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
     return $clave
 }
 
